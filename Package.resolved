@@ -1,5 +1,5 @@
 {
-  "originHash" : "daa91efb87025d16be52e7054d45662c069677fb5c732447c67b11d1738cb348",
+  "originHash" : "78041a6a606ca3075c95f51e8dd62eb9727600d954bbf0e3525cf2af2fe4a825",
   "pins" : [
     {
       "identity" : "swift-asn1",
@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Kingpin-Apps/swift-rdf-canonize.git",
       "state" : {
-        "revision" : "9b25ad1a2449b9df243cff8908d164aa5f07a867",
-        "version" : "0.2.3"
+        "revision" : "3b39030c5fc3be968a7feda1f0098cb13d05f77c",
+        "version" : "0.3.0"
       }
     }
   ],
