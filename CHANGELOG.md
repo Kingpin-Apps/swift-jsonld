@@ -1,3 +1,9 @@
+## 0.2.0 (2026-12-30)
+
+### Fix
+
+- refuse content that would be dropped and limit document loading
+
 ## 0.1.5 (2026-11-08)
 
 ### Fix
