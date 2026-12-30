@@ -12,10 +12,9 @@ extension JSONLD {
     /// - `@base`, `@vocab`, `@language`, `@direction` (top-level)
     /// - Term definitions via `createTermDefinition`
     /// - Remote context dereferencing via `options.documentLoader`
+    /// - `@import`
     /// - `@propagate` revert state
-    ///
-    /// Not yet implemented: `@import` (1.1), full `@protected` enforcement,
-    /// `@version` upgrade.
+    /// - `@protected` terms, via `createTermDefinition`
     static func processContext(
         activeContext: ActiveContext,
         localContext: JSON,
@@ -27,6 +26,9 @@ extension JSONLD {
         options: Options
     ) async throws(JSONLD.Error) -> ActiveContext {
         var result = activeContext
+
+        options.callState?.enterContext()
+        defer { options.callState?.leaveContext() }
 
         // Step 1–2: normalize to an array of contexts.
         let contexts: [JSON]
@@ -86,11 +88,6 @@ extension JSONLD {
 
             case .string(let urlStr):
                 // §5.1 step 5.2: dereference the remote context.
-                guard let loader = options.documentLoader else {
-                    throw .loadingRemoteContextFailed(
-                        "no documentLoader configured to fetch \(urlStr)"
-                    )
-                }
                 // Resolve relative to the current base.
                 let resolvedURL: URL
                 if let base = baseURL, let u = URL(string: urlStr, relativeTo: base) {
@@ -105,15 +102,7 @@ extension JSONLD {
                 if remoteContexts.contains(key) {
                     throw .recursiveContextInclusion(key)
                 }
-                if remoteContexts.count + 1 > options.maxRemoteContextsLoaded {
-                    throw .maxRemoteContextsExceeded
-                }
-                let remoteDoc: RemoteDocument
-                do {
-                    remoteDoc = try await loader.load(url: resolvedURL)
-                } catch {
-                    throw .loadingRemoteContextFailed("\(urlStr): \(error)")
-                }
+                let remoteDoc = try await loadRemoteContext(resolvedURL, reference: urlStr, options: options)
                 guard case .object(let docMap) = remoteDoc.document,
                       let innerCtx = docMap["@context"]
                 else {
@@ -150,11 +139,6 @@ extension JSONLD {
                     guard case .string(let importURL) = importValue else {
                         throw .other(code: "invalid @import value", message: "@import value must be a string")
                     }
-                    guard let loader = options.documentLoader else {
-                        throw .loadingRemoteContextFailed(
-                            "no documentLoader configured to fetch @import \(importURL)"
-                        )
-                    }
                     let resolvedURL: URL
                     if let base = baseURL, let u = URL(string: importURL, relativeTo: base) {
                         resolvedURL = u.absoluteURL
@@ -163,12 +147,7 @@ extension JSONLD {
                     } else {
                         throw .loadingRemoteContextFailed("invalid @import URL: \(importURL)")
                     }
-                    let imported: RemoteDocument
-                    do {
-                        imported = try await loader.load(url: resolvedURL)
-                    } catch {
-                        throw .loadingRemoteContextFailed("@import \(importURL): \(error)")
-                    }
+                    let imported = try await loadRemoteContext(resolvedURL, reference: "@import \(importURL)", options: options)
                     guard case .object(let importedDoc) = imported.document,
                           case .object(let importedCtx) = importedDoc["@context"] ?? .null
                     else {
@@ -201,6 +180,34 @@ extension JSONLD {
         }
 
         return result
+    }
+
+    /// Fetches a remote context, or returns the copy this call already has.
+    ///
+    /// Two limits apply: the number of different documents per call, and
+    /// the number of references followed while processing one context,
+    /// which stops a few small contexts that refer to each other several
+    /// times from multiplying.
+    private static func loadRemoteContext(
+        _ url: URL, reference: String, options: Options
+    ) async throws(JSONLD.Error) -> RemoteDocument {
+        guard let loader = options.documentLoader else {
+            throw .loadingRemoteContextFailed("no documentLoader configured to fetch \(reference)")
+        }
+        let limit = options.maxRemoteContextsLoaded
+        let state = options.callState
+        guard state?.countReference(limit: limit) != false else { throw .maxRemoteContextsExceeded }
+        if let known = state?.remoteContexts[url] { return known }
+        guard (state?.remoteContexts.count ?? 0) < limit else { throw .maxRemoteContextsExceeded }
+        let loaded: RemoteDocument
+        do {
+            loaded = try await loader.load(url: url)
+        } catch {
+            throw .loadingRemoteContextFailed("\(reference): \(error)")
+        }
+        try options.checkNestingDepth(loaded.document)
+        state?.remoteContexts[url] = loaded
+        return loaded
     }
 
     private static func processContextObject(
@@ -241,7 +248,7 @@ extension JSONLD {
             // Resolve subsequent @base values against the current
             // context base, not the original document base — so that
             // multiple contexts in an array can chain.
-            let resolveBase = result.baseIRI ?? baseURL
+            let resolveBase = result.baseIRIString ?? baseURL?.absoluteString
             switch baseValue {
             case .null:
                 result.baseIRI = nil
@@ -256,14 +263,12 @@ extension JSONLD {
                     // raw string verbatim, which fails the toRDF WF
                     // filter on `<>` (tli12).
                     result.baseIRI = nil
-                } else if let base = resolveBase,
-                          let url = URL(string: resolveAgainstBase(s, base: base))
-                {
-                    result.baseIRI = url.absoluteURL
-                } else if let url = URL(string: s, relativeTo: resolveBase) {
-                    result.baseIRI = url.absoluteURL
                 } else {
-                    throw .other(code: "invalid base IRI", message: "invalid @base: \(s)")
+                    let text = resolveBase.map { resolveAgainstBase(s, base: $0) } ?? s
+                    guard let url = URL(string: text) else {
+                        throw .other(code: "invalid base IRI", message: "invalid @base: \(s)")
+                    }
+                    result.setBase(url, text: text)
                 }
             default:
                 throw .other(code: "invalid base IRI", message: "@base must be a string or null")
@@ -279,22 +284,13 @@ extension JSONLD {
                 // relative (or empty) @vocab in 1.1 resolves against
                 // the document base IRI.
                 var defs: [String: Bool] = [:]
-                let expanded: String?
-                do {
-                    expanded = try await expandIRI(
-                        value: s, activeContext: &result,
-                        documentRelative: true,
-                        vocab: true, localContext: map,
-                        defined: &defs, options: options
-                    )
-                } catch {
-                    expanded = nil
-                }
-                if let expanded {
-                    result.vocabularyMapping = expanded
-                } else {
-                    result.vocabularyMapping = s
-                }
+                result.vocabularyMapping = try await expandIRI(
+                    value: s, activeContext: &result,
+                    documentRelative: true,
+                    vocab: true, localContext: map,
+                    defined: &defs, overrideProtected: overrideProtected,
+                    options: options
+                ) ?? s
             default:
                 throw .other(code: "invalid vocab mapping",
                              message: "@vocab must be a string or null")
@@ -348,20 +344,22 @@ extension JSONLD {
             if case .bool(let b) = map["@protected"] ?? .null { return b }
             return false
         }()
+        if let value = map["@protected"] { try checkProtectedValue(value) }
         var defined: [String: Bool] = [:]
-        for key in map.keys {
+        for key in map.keys.sorted() {
             if contextLevelKeywords.contains(key) { continue }
             // Per [JSON-LD 1.1 §4.1.3](https://www.w3.org/TR/json-ld11/#aliasing-keywords),
             // `@type` and `@id` can carry their own term definition
             // (used to attach `@container: @set` to `@type`, or to
             // alias `@type` to a different term). Other REAL keywords
             // throw `keyword redefinition`; other `@`-prefixed names
-            // (e.g. `@foo`) are reserved and silently skipped.
+            // (e.g. `@foo`) are reserved and skipped.
             if hasKeywordForm(key), key != "@type", key != "@id" {
                 if Keyword(rawValue: key) != nil {
                     throw .other(code: "keyword redefinition",
                                  message: "cannot redefine keyword \(key)")
                 }
+                try options.dropped("the reserved term '\(key)' in a context")
                 continue
             }
             try await createTermDefinition(
@@ -377,18 +375,6 @@ extension JSONLD {
     }
 
     /// Create Term Definition — [JSON-LD 1.1 API §5.2](https://www.w3.org/TR/json-ld11-api/#create-term-definition).
-    ///
-    /// **Status — Phase 2 stub.** Handles the most common shapes
-    /// (string value mapping to an IRI; `{"@id": "..."}` form). Many
-    /// spec edge cases are NOT yet implemented:
-    /// - `@reverse` properties
-    /// - `@container` with multi-value sets
-    /// - `@nest`
-    /// - `@protected` enforcement
-    /// - `@prefix` opt-in
-    /// - Scoped `@context`
-    /// - Language/direction mappings
-    /// - Type mapping resolution against `@vocab`
     static func createTermDefinition(
         term: String,
         activeContext: inout ActiveContext,
@@ -420,7 +406,7 @@ extension JSONLD {
         }
         defined[term] = false
 
-        guard let value = localContext[term] else {
+        guard let value = localContext.exact(term) else {
             defined[term] = true
             return
         }
@@ -486,6 +472,11 @@ extension JSONLD {
         // as protected, and we're not in override-protected mode, the
         // new definition must be SAME except for `@protected` itself —
         // otherwise throw `protected term redefinition`.
+        if let index = activeContext.termDefinitions.index(forKey: term),
+           !activeContext.termDefinitions.keys[index].isIdentical(to: term)
+        {
+            throw .invalidTermDefinition("term \(term) differs from another term only in Unicode normalization")
+        }
         let existingDef = activeContext.termDefinitions[term]
         // Redefinition: remove any previous term def so the string-
         // value path (which IRI-expands and falls back to vocab) sees
@@ -509,17 +500,22 @@ extension JSONLD {
             //  - Otherwise IRI-expand vocab+localContext (handles
             //    aliasing chains like url→id→@id).
             if Keyword(rawValue: iri) != nil {
+                if iri == "@context" {
+                    throw .invalidKeywordAlias("term \(term) cannot alias keyword @context")
+                }
                 def.iriMapping = iri
             } else if hasKeywordForm(iri) {
+                try options.dropped("the reserved value '\(iri)' of term '\(term)'")
                 def.iriMapping = nil
             } else {
-                var defs = defined
                 if let expanded = try await expandIRI(
                     value: iri,
                     activeContext: &activeContext,
                     vocab: true,
                     localContext: localContext,
-                    defined: &defs,
+                    defined: &defined,
+                    protectedDefault: protectedDefault,
+                    overrideProtected: overrideProtected,
                     options: options
                 ) {
                     def.iriMapping = expanded
@@ -535,6 +531,11 @@ extension JSONLD {
             }
 
         case .object(let map):
+            // §5.2 step 26: no other entries are allowed.
+            for entry in map.keys.sorted() where !termDefinitionEntries.contains(entry) {
+                throw .invalidTermDefinition("term \(term) has the unknown entry \(entry)")
+            }
+            if let value = map["@protected"] { try checkProtectedValue(value) }
             // §5.2 step 13.1: validate `@id` value type. Must be a
             // string or null; anything else is `invalid IRI mapping`.
             if let idVal = map["@id"], idVal != .null {
@@ -566,9 +567,9 @@ extension JSONLD {
                     // (iriMapping nil, no nullMapping flag) so the
                     // outer key lookup falls through to vocab/base
                     // resolution.
+                    try options.dropped("the reserved @id '\(s)' of term '\(term)'")
                     def.iriMapping = nil
                 } else {
-                    var defs = defined
                     // vocab:true so a relative term like "bar" against
                     // @vocab="http://example/" resolves to
                     // "http://example/bar". documentRelative:true so
@@ -580,7 +581,9 @@ extension JSONLD {
                         documentRelative: true,
                         vocab: true,
                         localContext: localContext,
-                        defined: &defs,
+                        defined: &defined,
+                        protectedDefault: protectedDefault,
+                        overrideProtected: overrideProtected,
                         options: options
                     ) {
                         def.iriMapping = expanded
@@ -646,7 +649,6 @@ extension JSONLD {
                 }
                 // Expand the type mapping against the *current* result
                 // context so e.g. "xsd:date" resolves to the full IRI.
-                var defs = defined
                 let expanded: String?
                 if let e = try await expandIRI(
                     value: t,
@@ -654,7 +656,9 @@ extension JSONLD {
                     documentRelative: true,
                     vocab: true,
                     localContext: localContext,
-                    defined: &defs,
+                    defined: &defined,
+                    protectedDefault: protectedDefault,
+                    overrideProtected: overrideProtected,
                     options: options
                 ) {
                     expanded = e
@@ -756,11 +760,14 @@ extension JSONLD {
                                  message: "@language on term \(term) must be a string or null")
                 }
             }
-            if case .string(let d) = map["@direction"] ?? .null {
-                if d == "ltr" { def.directionMapping = .ltr }
-                else if d == "rtl" { def.directionMapping = .rtl }
-            } else if case .null = map["@direction"] ?? .object([:]) {
-                def.directionMapping = .null
+            switch map["@direction"] {
+            case nil: break
+            case .string("ltr"): def.directionMapping = .ltr
+            case .string("rtl"): def.directionMapping = .rtl
+            case .null: def.directionMapping = .null
+            default:
+                throw .other(code: "invalid base direction",
+                             message: "@direction on term \(term) must be \"ltr\", \"rtl\", or null")
             }
             // Store the property-scoped @context if present. We
             // capture null contexts too (they mean "reset the active
@@ -842,16 +849,18 @@ extension JSONLD {
                 // IRI mapping is the keyword `@nest`. ten01: the value
                 // names a term that isn't defined anywhere.
                 if nestVal != "@nest" {
-                    var nestDef = activeContext.termDefinitions[nestVal]
-                    if nestDef == nil, localContext[nestVal] != nil {
+                    var nestDef = activeContext.termDefinitions.exact(nestVal)
+                    if nestDef == nil, localContext.exact(nestVal) != nil {
                         try await createTermDefinition(
                             term: nestVal,
                             activeContext: &activeContext,
                             localContext: localContext,
                             defined: &defined,
+                            protectedDefault: protectedDefault,
+                            overrideProtected: overrideProtected,
                             options: options
                         )
-                        nestDef = activeContext.termDefinitions[nestVal]
+                        nestDef = activeContext.termDefinitions.exact(nestVal)
                     }
                     if nestDef?.iriMapping != "@nest" {
                         throw .other(code: "invalid @nest value",
@@ -904,14 +913,14 @@ extension JSONLD {
                     def.iriMapping = r
                     def.reverseProperty = true
                 } else if hasKeywordForm(r) {
+                    try options.dropped("the reserved @reverse '\(r)' of term '\(term)'")
                     def.iriMapping = nil
                     // Not a reverse property — fall through to vocab.
                 } else {
-                    var defs = defined
                     if let expanded = try await expandIRI(
                         value: r, activeContext: &activeContext,
                         vocab: true, localContext: localContext,
-                        defined: &defs, options: options
+                        defined: &defined, protectedDefault: protectedDefault, overrideProtected: overrideProtected, options: options
                     ) {
                         def.iriMapping = expanded
                     } else {
@@ -959,27 +968,30 @@ extension JSONLD {
                         // expansion, but definition-time concatenation is
                         // unconditional). Force a forward-reference define
                         // of the prefix first if needed.
-                        if defined[prefix] == nil, localContext[prefix] != nil {
+                        if defined[prefix] == nil, localContext.exact(prefix) != nil {
                             try await createTermDefinition(
                                 term: prefix,
                                 activeContext: &activeContext,
                                 localContext: localContext,
                                 defined: &defined,
+                                protectedDefault: protectedDefault,
+                                overrideProtected: overrideProtected,
                                 options: options
                             )
                         }
-                        if let prefixDef = activeContext.termDefinitions[prefix],
+                        if let prefixDef = activeContext.termDefinitions.exact(prefix),
                            let prefixIRI = prefixDef.iriMapping
                         {
                             def.iriMapping = prefixIRI + suffix
                         } else {
-                            var defs = defined
                             if let expanded = try await expandIRI(
                                 value: term,
                                 activeContext: &activeContext,
                                 vocab: true,
                                 localContext: localContext,
-                                defined: &defs,
+                                defined: &defined,
+                                protectedDefault: protectedDefault,
+                                overrideProtected: overrideProtected,
                                 options: options
                             ) {
                                 def.iriMapping = expanded
@@ -989,14 +1001,15 @@ extension JSONLD {
                         }
                     }
                 } else if term.contains("/") {
-                    var defs = defined
                     if let expanded = try await expandIRI(
                         value: term,
                         activeContext: &activeContext,
                         documentRelative: true,
                         vocab: true,
                         localContext: localContext,
-                        defined: &defs,
+                        defined: &defined,
+                        protectedDefault: protectedDefault,
+                        overrideProtected: overrideProtected,
                         options: options
                     ) {
                         def.iriMapping = expanded
@@ -1036,31 +1049,25 @@ extension JSONLD {
 
         // §5.2 step 5 — finalize `@protected`. A term-level
         // `@protected: true/false` overrides the context-level default.
-        // Retain protection on redefinition: if the existing def was
-        // protected and the new map doesn't explicitly say otherwise,
-        // the redefined term stays protected (tpr42). Without this,
-        // an identical redefinition in an unprotected context would
-        // silently drop protection, allowing a later redefinition with
-        // a different IRI mapping to slip through.
         let termProtected: Bool = {
             if case .object(let m) = value,
                case .bool(let b) = m["@protected"] ?? .null
             { return b }
-            if let existingDef, existingDef.protected { return true }
             return protectedDefault
         }()
         def.protected = termProtected
 
-        // If an existing protected def is being redefined, the new def
-        // must be SAME as the existing one (ignoring `@protected`
-        // itself), per §5.2 step 5. Otherwise throw.
+        // A protected definition can only be repeated, ignoring
+        // `@protected` itself (§5.2 step 5). It then stays exactly as it
+        // was, protection included, so that a later context cannot
+        // change it either (tpr42).
         if let existingDef, existingDef.protected, !overrideProtected {
-            var existingForCompare = existingDef
-            existingForCompare.protected = def.protected
-            if existingForCompare != def {
+            def.protected = true
+            if existingDef != def {
                 throw .other(code: "protected term redefinition",
                              message: "term \(term) is protected and cannot be redefined")
             }
+            def = existingDef
         }
 
         // §5.2 steps 17 + 22 — an IRI-shaped term name's IRI mapping
@@ -1089,7 +1096,7 @@ extension JSONLD {
                         "term \(term) is an absolute IRI but @id (\(mapping)) differs")
                 }
             } else if prefix != "_",
-                      let prefixDef = activeContext.termDefinitions[prefix],
+                      let prefixDef = activeContext.termDefinitions.exact(prefix),
                       let prefixIRI = prefixDef.iriMapping
             {
                 // Compact-IRI-shaped term name with a known prefix in
@@ -1107,9 +1114,18 @@ extension JSONLD {
         defined[term] = true
     }
 
-    /// True when `s` carries IRI-reserved characters Foundation would
-    /// silently percent-encode (closes tli12: `@base: "http://invalid/<>/"`
-    /// shouldn't slip past the WF filter after URL parsing).
+    /// Entries that the object form of a term definition may have.
+    private static let termDefinitionEntries: Set<String> = [
+        "@id", "@reverse", "@container", "@context", "@direction", "@index",
+        "@language", "@nest", "@prefix", "@protected", "@type",
+    ]
+
+    private static func checkProtectedValue(_ value: JSON) throws(JSONLD.Error) {
+        guard case .bool = value else {
+            throw .other(code: "invalid @protected value", message: "@protected must be a boolean")
+        }
+    }
+
     /// True if a scoped `@context` value contains (directly or in an
     /// array) a string-shaped reference that would require loading
     /// via the document loader. Used to skip definition-time
@@ -1123,6 +1139,8 @@ extension JSONLD {
         }
     }
 
+    /// True when `s` carries characters that no IRI may contain (tli12:
+    /// `@base: "http://invalid/<>/"`).
     private static func containsInvalidIRIChars(_ s: String) -> Bool {
         for scalar in s.unicodeScalars {
             if scalar.value < 0x20 { return true }

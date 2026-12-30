@@ -49,9 +49,6 @@ struct UntrustedInputTests {
         }
         let wellFormed: JSONLD.JSON = ["@context": Self.vocab, "t": ["@value": "kept", "@language": "en"]]
         _ = try await JSONLD.canonize(wellFormed, options: options)
-        // An unmapped @type term (as in the CIP-100 example) still passes.
-        let relativeType: JSONLD.JSON = ["@context": ["a": "https://example.com/a"], "@type": "Other", "a": "x"]
-        _ = try await JSONLD.canonize(relativeType, options: options)
     }
 
     @Test("A finite work factor stops a poison document quickly")

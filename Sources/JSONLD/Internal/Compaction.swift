@@ -108,13 +108,13 @@ extension JSONLD {
             return nil
         }()
         if let propLocalCtx {
-            ctx = (try? await processContext(
+            ctx = try await processContext(
                 activeContext: ctx,
                 localContext: propLocalCtx,
                 baseURL: options.base,
                 overrideProtected: true,
                 options: options
-            )) ?? ctx
+            )
         }
         var inverse = inverse
         // If we changed the context due to a property-scoped @context
@@ -363,21 +363,21 @@ extension JSONLD {
                                 if let indexProp = termDef?.indexMapping {
                                     var ctxCopy = ctx
                                     var defs: [String: Bool] = [:]
-                                    let indexIRI = (try? await expandIRI(
+                                    let indexIRIResolved = try await expandIRI(
                                         value: indexProp,
                                         activeContext: &ctxCopy,
                                         vocab: true,
                                         defined: &defs,
                                         options: options
-                                    )) ?? indexProp
-                                    let indexIRIResolved = indexIRI
+                                    ) ?? indexProp
                                     let indexTermDef = ctx.termDefinitions[indexProp]
                                     let indexTypeIRIInterprets =
                                         indexTermDef?.typeMapping == "@id"
                                         || indexTermDef?.typeMapping == "@vocab"
 
                                     var indexMap: [String: JSON] = [:]
-                                    for item in items {
+                                    if case .object(let existing) = result[compactedKey] ?? .null { indexMap = existing }
+                                    for item in termItems {
                                         guard case .object(var rawInner) = item else { continue }
                                         let rawValues: [JSON]
                                         if let bucket = rawInner[indexIRIResolved] {
@@ -420,47 +420,36 @@ extension JSONLD {
                                             element: .object(rawInner), compactArrays: compactArrays,
                                             ordered: ordered, inverse: inverse, options: options
                                         )
-                                        indexMap[key] = compactedInner
+                                        addMapValue(compactedInner, under: key, to: &indexMap, asArray: containers.contains(.set))
                                     }
-                                    if case .object(let existing) = result[compactedKey] ?? .null {
-                                        var merged = existing
-                                        for (k, v) in indexMap { merged[k] = v }
-                                        result[compactedKey] = .object(merged)
-                                    } else {
-                                        result[compactedKey] = .object(indexMap)
-                                    }
+                                    result[compactedKey] = .object(indexMap)
                                     continue
                                 }
                                 let inner: [JSON]
                                 if case .array(let arr) = compactedValue { inner = arr }
                                 else { inner = [compactedValue] }
                                 var indexMap: [String: JSON] = [:]
+                                if case .object(let existing) = result[compactedKey] ?? .null { indexMap = existing }
                                 let indexAlias = try inverse.compact("@index", activeContext: ctx)
+                                let noneAlias = try inverse.compact("@none", activeContext: ctx)
                                 for item in inner {
-                                    guard case .object(var m) = item else { continue }
+                                    guard case .object(var m) = item else {
+                                        // A node compacted to its bare @id.
+                                        addMapValue(item, under: noneAlias, to: &indexMap, asArray: containers.contains(.set))
+                                        continue
+                                    }
                                     let idx: String? = {
                                         if case .string(let s) = m["@index"] ?? .null { return s }
                                         if case .string(let s) = m[indexAlias] ?? .null { return s }
                                         return nil
                                     }()
-                                    guard let idx else { continue }
                                     m.removeValue(forKey: "@index")
                                     m.removeValue(forKey: indexAlias)
-                                    indexMap[idx] = .object(m)
+                                    addMapValue(.object(m), under: idx ?? noneAlias, to: &indexMap, asArray: containers.contains(.set))
                                 }
-                                if case .object(let existing) = result[compactedKey] ?? .null {
-                                    var merged = existing
-                                    for (k, v) in indexMap { merged[k] = v }
-                                    result[compactedKey] = .object(merged)
-                                } else {
-                                    result[compactedKey] = .object(indexMap)
-                                }
-                            } else if case .array(let existing) = result[compactedKey] ?? .null,
-                                      case .array(let new) = compactedValue
-                            {
-                                result[compactedKey] = .array(existing + new)
+                                result[compactedKey] = .object(indexMap)
                             } else {
-                                result[compactedKey] = compactedValue
+                                addMapValue(compactedValue, under: compactedKey, to: &result, asArray: false)
                             }
                         } else {
                             revOut[compactedKey] = compactedValue
@@ -620,14 +609,13 @@ extension JSONLD {
                         // Resolve the indexed property term to its IRI.
                         var ctxCopy = ctx
                         var defs: [String: Bool] = [:]
-                        let indexIRI = (try? await expandIRI(
+                        let indexIRIResolved = try await expandIRI(
                             value: indexProp,
                             activeContext: &ctxCopy,
                             vocab: true,
                             defined: &defs,
                             options: options
-                        )) ?? indexProp
-                        let indexIRIResolved = indexIRI
+                        ) ?? indexProp
 
                         let rawValues: [JSON]
                         if let bucket = m[indexIRIResolved] {
@@ -1008,22 +996,20 @@ extension JSONLD {
                             return nil
                         }()
                         if let typeDef, let typeLocal = typeDef.localContext {
-                            if let newCtx = try? await processContext(
+                            typeCtx = try await processContext(
                                 activeContext: typeCtx,
                                 localContext: typeLocal,
                                 baseURL: options.base,
                                 propagate: false,
                                 options: options
-                            ) {
-                                typeCtx = newCtx
-                                // Typemap-driven activation: leave the
-                                // explicit-@type flag clear so the
-                                // inner compact() doesn't rebuild the
-                                // inverse on revert and drop the
-                                // type-scoped term mappings (tm007).
-                                typeCtx.previousContextFromExplicitType = false
-                                typeInverse = InverseContext(typeCtx)
-                            }
+                            )
+                            // Typemap-driven activation: leave the
+                            // explicit-@type flag clear so the
+                            // inner compact() doesn't rebuild the
+                            // inverse on revert and drop the
+                            // type-scoped term mappings (tm007).
+                            typeCtx.previousContextFromExplicitType = false
+                            typeInverse = InverseContext(typeCtx)
                         }
                     }
                     var compactedItem = try await compact(
@@ -1152,6 +1138,21 @@ extension JSONLD {
         return .object(result)
     }
 
+    /// Adds `value` to the values that `map` already has under `key`.
+    private static func addMapValue(
+        _ value: JSON, under key: String, to map: inout [String: JSON], asArray: Bool
+    ) {
+        func array(_ value: JSON) -> [JSON] {
+            if case .array(let items) = value { return items }
+            return [value]
+        }
+        if let existing = map[key] {
+            map[key] = .array(array(existing) + array(value))
+        } else {
+            map[key] = asArray ? .array(array(value)) : value
+        }
+    }
+
     /// Value compaction — [JSON-LD 1.1 API §8.10](https://www.w3.org/TR/json-ld11-api/#value-compaction).
     private static func compactValue(
         _ map: [String: JSON],
@@ -1170,7 +1171,8 @@ extension JSONLD {
             switch termDef?.directionMapping {
             case .some(.ltr): return "ltr"
             case .some(.rtl): return "rtl"
-            default:
+            case .some(.null): return nil
+            case nil:
                 switch ctx.defaultBaseDirection {
                 case .some(.ltr): return "ltr"
                 case .some(.rtl): return "rtl"
@@ -1199,33 +1201,21 @@ extension JSONLD {
             if let mt = mapType, mt == typeMapping {
                 return map["@value"]!
             }
-            // Language + direction match
-            if mapLang != nil, mapLang == langMapping, mapDir == dirMapping {
-                return map["@value"]!
-            }
-            // Language only
-            if mapLang != nil, mapLang == langMapping {
-                return map["@value"]!
-            }
-            // Direction only
-            if mapDir != nil, mapDir == dirMapping {
+            // Both the language and the direction have to match: a bare
+            // string takes both from the context.
+            if mapLang != nil || mapDir != nil, mapLang == langMapping, mapDir == dirMapping {
                 return map["@value"]!
             }
         }
-        // {"@value": v} sole key, with no default-language string concern.
+        // {"@value": v} sole key, unless the context gives strings a language or direction.
         let keyCount = map.keys.count
         let isValueOnlyKey = (keyCount == 1 || (keyCount == 2 && map["@index"] != nil && !preserveIndex))
-        let hasDefaultLanguage = ctx.defaultLanguage != nil
         let isValueString: Bool = {
             if case .string = map["@value"] ?? .null { return true }
             return false
         }()
-        let hasNullMapping: Bool = {
-            if case .null = termDef?.languageMapping { return true }
-            return false
-        }()
         if isValueOnlyKey, typeMapping != "@none",
-           (!hasDefaultLanguage || !isValueString || hasNullMapping)
+           !isValueString || (langMapping == nil && dirMapping == nil)
         {
             return map["@value"]!
         }

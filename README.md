@@ -106,6 +106,40 @@ let cb = try await JSONLD.canonize(b)
 assert(ca == cb)  // Semantically equivalent → identical canonical form.
 ```
 
+### Safe mode
+
+JSON-LD drops what it cannot map: keys the context does not define,
+keywords in the wrong place, and more. That is no problem when reading data, but it
+is when hashing or signing it, because a reader sees text that the hash does
+not cover. Turn on `safeMode` to make such content an error:
+
+```swift
+var options = JSONLD.Options()
+options.safeMode = true
+
+// "note" is not in the context, so this throws.
+try await JSONLD.canonize([
+    "@context": ["name": "http://xmlns.com/foaf/0.1/name"],
+    "name": "Alice",
+    "note": "not covered by the hash",
+], options: options)
+```
+
+Some differences mean nothing in JSON-LD, so safe mode accepts them and the
+canonical form stays the same:
+
+- the order of a plain array, and values repeated in it
+- a mapped key whose value is null, `[]` or an array of nulls
+- the spelling of a blank node label (`"_:x"`)
+- definitions in an `@context` that the document does not use
+
+A relative `@type`, one that the context does not define, is rejected too.
+Some published documents contain them. Set `allowRelativeTypes` to accept
+those, and check the values yourself: they are not in the canonical form.
+
+Parse the text with `JSONLD.JSON(parsing:)`. Other parsers keep one of two
+equal keys and round large integers; this one throws.
+
 ### Remote contexts
 
 By default a string-shaped `@context` reference throws
@@ -118,6 +152,12 @@ options.documentLoader = URLSessionDocumentLoader()
 
 let expanded = try await JSONLD.expand(input, options: options)
 ```
+
+`URLSessionDocumentLoader` accepts only `https` URLs, 2xx answers and
+documents up to 4 MiB. Pass `allowsInsecureHTTP: true` or another
+`maxDocumentBytes` to change that. It does not restrict which hosts a
+document can name; a server that processes documents from strangers should
+supply a loader with a fixed list of contexts.
 
 The full DocC catalog covers all eight operations with worked examples;
 see [Sources/JSONLD/JSONLD.docc/Documentation.md](Sources/JSONLD/JSONLD.docc/Documentation.md).

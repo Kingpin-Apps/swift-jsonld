@@ -3,21 +3,8 @@ import Foundation
 extension JSONLD {
     /// Expansion Algorithm — [JSON-LD 1.1 API §7.1](https://www.w3.org/TR/json-ld11-api/#expansion-algorithm).
     ///
-    /// **Status — Phase 2 in progress.** Currently handles:
-    /// - `null` → `null`
-    /// - Arrays (recursive)
-    /// - Objects with `@context`, simple property mapping, scalars
-    ///
-    /// Not yet implemented (many spec edge cases):
-    /// - `@reverse`, `@nest`, `@included`, `@graph` handling
-    /// - Container-based key iteration (`@list`, `@set`, `@index`,
-    ///   `@language`, `@id`, `@type`, `@graph`)
-    /// - Type-scoped + property-scoped contexts
-    /// - Free-floating node detection + dropping
-    /// - `@value` object validation
-    /// - `@json` literal handling
-    /// - Frame expansion
-    /// - Negative-evaluation error code emission for all spec paths
+    /// With `options.safeMode`, every place that leaves a piece of the
+    /// input out of the result throws instead of dropping it.
     static func expand(
         activeContext: ActiveContext,
         activeProperty: String?,
@@ -31,18 +18,39 @@ extension JSONLD {
         var ctx = activeContext
 
         // Step 1: null → null
-        if case .null = element { return .null }
+        if case .null = element {
+            try options.dropped("a null value for \(activeProperty ?? "the document")")
+            return .null
+        }
 
-        // Step 2: scalar → value expansion if active property is set
-        if case .bool = element { return await expandValue(element, activeProperty: activeProperty, activeContext: ctx) }
-        if case .int = element { return await expandValue(element, activeProperty: activeProperty, activeContext: ctx) }
-        if case .double = element { return await expandValue(element, activeProperty: activeProperty, activeContext: ctx) }
-        if case .string = element { return await expandValue(element, activeProperty: activeProperty, activeContext: ctx) }
+        let isFreeFloating = activeProperty == nil || activeProperty == "@graph"
+
+        // Step 2: scalar → value expansion if active property is set.
+        // A scalar with no property (top level or `@graph`) is dropped.
+        switch element {
+        case .bool, .int, .double, .string:
+            if isFreeFloating {
+                try options.dropped("a value that belongs to no property")
+                return .null
+            }
+        default: break
+        }
+        if case .bool = element { return try await expandValue(element, activeProperty: activeProperty, activeContext: ctx, options: options) }
+        if case .int = element { return try await expandValue(element, activeProperty: activeProperty, activeContext: ctx, options: options) }
+        if case .double = element { return try await expandValue(element, activeProperty: activeProperty, activeContext: ctx, options: options) }
+        if case .string = element { return try await expandValue(element, activeProperty: activeProperty, activeContext: ctx, options: options) }
 
         // Step 3: arrays
         if case .array(let items) = element {
+            // §7.1 step 5.2.2: inside a `@container: @list` term, a nested
+            // array is a nested list.
+            let nestsLists = activeProperty
+                .flatMap { ctx.termDefinitions.exact($0) }?.containerMapping.contains(.list) == true
             var out: [JSON] = []
             for item in items {
+                // A null among the values of a property says nothing. In a
+                // list it does, because it has a position.
+                if case .null = item, !isFreeFloating, !nestsLists { continue }
                 let expanded = try await expand(
                     activeContext: ctx,
                     activeProperty: activeProperty,
@@ -56,17 +64,14 @@ extension JSONLD {
                 switch expanded {
                 case .null:
                     continue
+                case .array(let inner) where nestsLists:
+                    out.append(.object(["@list": .array(inner)]))
                 case .array(let inner):
+                    if inner.isEmpty {
+                        try options.dropped("an empty array inside the values of \(activeProperty ?? "the document")")
+                    }
                     out.append(contentsOf: inner)
                 default:
-                    // Drop free-floating value/list objects at top level
-                    // (active property is nil or @graph).
-                    if activeProperty == nil || activeProperty == "@graph",
-                       case .object(let m) = expanded
-                    {
-                        if m["@value"] != nil { continue }
-                        if m["@list"] != nil { continue }
-                    }
                     out.append(expanded)
                 }
             }
@@ -113,7 +118,7 @@ extension JSONLD {
             }
             if !skipRevert {
                 let propertyScopedCtx: JSON? = activeProperty
-                    .flatMap { ctx.termDefinitions[$0]?.localContext }
+                    .flatMap { ctx.termDefinitions.exact($0)?.localContext }
                 ctx = prev.context
                 if let scoped = propertyScopedCtx {
                     ctx = try await processContext(
@@ -155,7 +160,7 @@ extension JSONLD {
         // `processContext` writes `previousContext` itself based on
         // the effective propagate flag, so we don't need to set it
         // here.
-        for key in map.keys {
+        for key in map.keys.sorted() {
             var defs: [String: Bool] = [:]
             let expanded = try await expandIRI(
                 value: key, activeContext: &ctx, vocab: true,
@@ -175,7 +180,7 @@ extension JSONLD {
                 // snapshot — a previous type-scoped activation's
                 // `[null]` reset would have wiped the def from the
                 // current `ctx` if we looked there.
-                if let typeDef = typeScopedContext.termDefinitions[typeName],
+                if let typeDef = typeScopedContext.termDefinitions.exact(typeName),
                    let typeCtx = typeDef.localContext
                 {
                     ctx = try await processContext(
@@ -190,1100 +195,27 @@ extension JSONLD {
         }
 
         var result: [String: JSON] = [:]
-        var defined: [String: Bool] = [:]
-
-        // Iteration order: process @nest LAST so its inner properties
-        // accumulate after the outer node's own properties. Source
-        // order would be the strict-spec answer but Swift's
-        // `[String: JSON]` doesn't preserve it.
-        let sortedKeys = map.keys.sorted { a, b in
-            let aNest = a == "@nest" || (ctx.termDefinitions[a]?.iriMapping == "@nest")
-            let bNest = b == "@nest" || (ctx.termDefinitions[b]?.iriMapping == "@nest")
-            if aNest != bNest { return !aNest }
-            return a < b
-        }
-        for key in sortedKeys {
-            let rawValue = map[key]!
-
-            let expandedKey = try await expandIRI(
-                value: key,
-                activeContext: &ctx,
-                vocab: true,
-                localContext: nil,
-                defined: &defined,
-                options: options
-            )
-
-            guard let expandedKey, expandedKey.contains(":") || Keyword(rawValue: expandedKey) != nil else {
-                // Drop terms that don't resolve to a keyword or
-                // absolute IRI — or, in safe mode, refuse to, so the
-                // caller never hashes a document with uncovered keys.
-                if options.safeMode {
-                    throw JSONLD.Error.other(
-                        code: "invalid property",
-                        message: "safe mode: key '\(key)' does not expand to a keyword or absolute IRI and would be dropped"
-                    )
-                }
-                continue
-            }
-
-            // Handle @id, @type, @value as special positions; otherwise
-            // recurse on the value with the term's active property.
-            if expandedKey == "@id" {
-                // §7.1 step 13.4.3: @id value must be a string. Non-
-                // strings are `invalid @id value`. (Null is allowed
-                // for keyword-form-`@id` paths but is wrapped in the
-                // `.null` case which falls through silently.)
-                switch rawValue {
-                case .null: break
-                case .string(let s):
-                    var defs: [String: Bool] = [:]
-                    let resolved = try await expandIRI(
-                        value: s,
-                        activeContext: &ctx,
-                        documentRelative: true,
-                        defined: &defs,
-                        options: options
-                    )
-                    if let resolved {
-                        // §7.1 step 13.4.3 — colliding keywords: two
-                        // keys in the same node both expanding to @id
-                        // with different values is invalid (ter26).
-                        if case .string(let existing) = result["@id"] ?? .null,
-                           existing != resolved
-                        {
-                            throw .other(code: "colliding keywords",
-                                         message: "two @id aliases set conflicting values")
-                        }
-                        result["@id"] = .string(resolved)
-                    } else if hasKeywordForm(s) {
-                        // §5.3 step 3: a keyword-form string that
-                        // isn't a real keyword resolves to null but
-                        // is still emitted as @id (jsonld.js does
-                        // this — the @id slot persists as null).
-                        result["@id"] = .null
-                    }
-                default:
-                    throw .other(code: "invalid @id value",
-                                 message: "@id value must be a string")
-                }
-            } else if expandedKey == "@type" {
-                let types: [String]
-                switch rawValue {
-                case .string(let s): types = [s]
-                case .array(let arr):
-                    // Every entry must be a string; non-strings throw.
-                    for item in arr {
-                        if case .string = item {} else {
-                            throw .other(code: "invalid type value",
-                                         message: "@type array entry must be a string")
-                        }
-                    }
-                    types = arr.compactMap { if case .string(let s) = $0 { return s } else { return nil } }
-                default:
-                    // §7.1: bare @type values that aren't strings or
-                    // arrays of strings are invalid.
-                    throw .other(code: "invalid type value",
-                                 message: "@type value must be a string or array of strings")
-                }
-                var expandedTypes: [JSON] = []
-                for t in types {
-                    var defs: [String: Bool] = [:]
-                    // §7.1 step 13.4.1.2: expand @type values against
-                    // the type-scoped context (pre-activation), not
-                    // the activated context — keeps type names like
-                    // "B" resolving against the outer @vocab even
-                    // when the type-scoped @context nullifies vocab.
-                    var typeCtxCopy = typeScopedContext
-                    if let r = try await expandIRI(
-                        value: t,
-                        activeContext: &typeCtxCopy,
-                        documentRelative: true,
-                        vocab: true,
-                        defined: &defs,
-                        options: options
-                    ) {
-                        expandedTypes.append(.string(r))
-                    }
-                }
-                if !expandedTypes.isEmpty {
-                    // Accumulate (so aliases like `type` and the literal
-                    // `@type` both contribute to one merged array).
-                    var merged: [JSON] = []
-                    if case .array(let existing) = result["@type"] ?? .null {
-                        merged = existing
-                    } else if let existing = result["@type"] {
-                        merged = [existing]
-                    }
-                    merged.append(contentsOf: expandedTypes)
-                    result["@type"] = .array(merged)
-                }
-            } else if expandedKey == "@value" {
-                result["@value"] = rawValue
-            } else if expandedKey == "@language" {
-                if case .string(let s) = rawValue {
-                    result["@language"] = .string(s.lowercased())
-                } else {
-                    result["@language"] = rawValue
-                }
-            } else if expandedKey == "@direction" || expandedKey == "@index" {
-                // §7.1 step 13.4.x: @index value must be a string.
-                if expandedKey == "@index" {
-                    if case .string = rawValue {} else {
-                        throw .other(code: "invalid @index value",
-                                     message: "@index value must be a string")
-                    }
-                }
-                result[expandedKey] = rawValue
-            } else if expandedKey == "@nest" {
-                // §7.1 step 13.4.4: @nest keys are unwrapped — their
-                // inner keys merge into the surrounding node object.
-                // When the original key was a `@nest`-aliased term,
-                // any property-scoped @context on that term applies
-                // to the inner properties.
-                var nestCtx = ctx
-                if let nestDef = ctx.termDefinitions[key],
-                   let nestLocalCtx = nestDef.localContext
-                {
-                    nestCtx = try await processContext(
-                        activeContext: nestCtx,
-                        localContext: nestLocalCtx,
-                        baseURL: baseURL,
-                        overrideProtected: true,
-                        options: options
-                    )
-                }
-                let items: [JSON]
-                if case .array(let arr) = rawValue { items = arr }
-                else { items = [rawValue] }
-                // §7.1 step 13.13: @nest value must be a map or array
-                // of maps — primitives or arrays of primitives throw
-                // `invalid @nest value`. Value objects (`{@value: …}`)
-                // are also rejected — @nest is for nested NODE-shape
-                // structure, not literals.
-                for item in items {
-                    guard case .object(let m) = item else {
-                        throw .other(code: "invalid @nest value",
-                                     message: "@nest value must be a map or array of maps")
-                    }
-                    if m["@value"] != nil {
-                        throw .other(code: "invalid @nest value",
-                                     message: "@nest value cannot be a value object")
-                    }
-                }
-                for item in items {
-                    guard case .object(let inner) = item else { continue }
-                    // Iterate with the same @nest-last sort the outer
-                    // loop uses so deep-nested values land in the
-                    // right order in accumulated arrays.
-                    let innerSorted = inner.keys.sorted { a, b in
-                        let aNest = a == "@nest" || (nestCtx.termDefinitions[a]?.iriMapping == "@nest")
-                        let bNest = b == "@nest" || (nestCtx.termDefinitions[b]?.iriMapping == "@nest")
-                        if aNest != bNest { return !aNest }
-                        return a < b
-                    }
-                    for nestedKey in innerSorted {
-                        let nestedValue = inner[nestedKey]!
-                        let processed = try await expand(
-                            activeContext: nestCtx,
-                            activeProperty: nestedKey,
-                            element: .object([nestedKey: nestedValue]),
-                            baseURL: baseURL,
-                            frameExpansion: frameExpansion,
-                            ordered: ordered,
-                            fromMap: false,
-                            options: options
-                        )
-                        guard case .object(let processedMap) = processed else { continue }
-                        for (pk, pv) in processedMap {
-                            // Accumulate; arrays append.
-                            if case .array(let existing) = result[pk] ?? .null,
-                               case .array(let new) = pv
-                            {
-                                result[pk] = .array(existing + new)
-                            } else {
-                                result[pk] = pv
-                            }
-                        }
-                    }
-                }
-            } else if expandedKey == "@reverse" {
-                // §7.1 step 13.10: @reverse key. Inner keys whose term
-                // is itself a reverse property cancel out — their
-                // values become FORWARD properties on the outer node.
-                // Other inner keys accumulate under the @reverse map.
-                guard case .object(let reverseMap) = rawValue else {
-                    throw .other(code: "invalid @reverse value",
-                                 message: "@reverse value must be a map")
-                }
-                // §7.1 step 13.10.1: @reverse map keys are property
-                // IRIs — keyword keys (other than reverse-internal
-                // ones) are invalid (ter25's `@reverse: {@id: …}`).
-                for revKey in reverseMap.keys {
-                    if Keyword(rawValue: revKey) != nil {
-                        throw .other(code: "invalid reverse property map",
-                                     message: "@reverse map cannot contain keyword \(revKey)")
-                    }
-                }
-                var reverseAccumulator: [String: JSON] = [:]
-                if case .object(let existing) = result["@reverse"] ?? .null {
-                    reverseAccumulator = existing
-                }
-                for (rk, rv) in reverseMap {
-                    var rdefs: [String: Bool] = [:]
-                    guard let revExpanded = try await expandIRI(
-                        value: rk,
-                        activeContext: &ctx,
-                        vocab: true,
-                        defined: &rdefs,
-                        options: options
-                    ), revExpanded.contains(":") else { continue }
-                    let expandedValue = try await expand(
-                        activeContext: ctx,
-                        activeProperty: rk,
-                        element: rv,
-                        baseURL: baseURL,
-                        frameExpansion: frameExpansion,
-                        ordered: ordered,
-                        fromMap: false,
-                        options: options
-                    )
-                    let asArray: JSON
-                    if case .array = expandedValue { asArray = expandedValue }
-                    else if case .null = expandedValue { continue }
-                    else { asArray = .array([expandedValue]) }
-
-                    // §7.1 step 13.10.5: each @reverse value must be a
-                    // node object — not a value object or list. The
-                    // semantics of "reverse property → value" only
-                    // make sense for node-to-node edges.
-                    if case .array(let items) = asArray {
-                        for item in items {
-                            guard case .object(let m) = item else {
-                                throw .other(code: "invalid reverse property value",
-                                             message: "@reverse property value must be a node object")
-                            }
-                            if m["@value"] != nil {
-                                throw .other(code: "invalid reverse property value",
-                                             message: "@reverse property value cannot be a value object")
-                            }
-                            if m["@list"] != nil {
-                                throw .other(code: "invalid reverse property",
-                                             message: "@reverse property value cannot be a list object")
-                            }
-                        }
-                    }
-
-                    // Detect double-reverse: if the term `rk` is itself
-                    // a reverse-property term, its expanded IRI lands
-                    // as a FORWARD property on the outer result.
-                    let innerIsReverse = ctx.termDefinitions[rk]?.reverseProperty == true
-                    if innerIsReverse {
-                        if case .array(let existing) = result[revExpanded] ?? .null,
-                           case .array(let new) = asArray
-                        {
-                            result[revExpanded] = .array(existing + new)
-                        } else {
-                            result[revExpanded] = asArray
-                        }
-                    } else {
-                        if case .array(let existingArr) = reverseAccumulator[revExpanded] ?? .null,
-                           case .array(let newArr) = asArray
-                        {
-                            reverseAccumulator[revExpanded] = .array(existingArr + newArr)
-                        } else {
-                            reverseAccumulator[revExpanded] = asArray
-                        }
-                    }
-                }
-                if !reverseAccumulator.isEmpty {
-                    result["@reverse"] = .object(reverseAccumulator)
-                }
-            } else if expandedKey == "@list" || expandedKey == "@set" {
-                let expandedValue = try await expand(
-                    activeContext: ctx,
-                    activeProperty: activeProperty,
-                    element: rawValue,
-                    baseURL: baseURL,
-                    frameExpansion: frameExpansion,
-                    ordered: ordered,
-                    fromMap: false,
-                    options: options
-                )
-                let asArray: JSON
-                if case .array = expandedValue {
-                    asArray = expandedValue
-                } else {
-                    asArray = .array([expandedValue])
-                }
-                // Note: the spec's "list of lists" rule is checked at
-                // the `@container: @list` coercion site, not on raw
-                // `@list: [...]` keyword forms — flatten/compact may
-                // pass already-expanded input through this branch with
-                // nested @lists that the original expand already
-                // validated (tli01/li02 etc.).
-                result[expandedKey] = asArray
-            } else if expandedKey == "@included" {
-                let expandedValue = try await expand(
-                    activeContext: ctx,
-                    activeProperty: nil,
-                    element: rawValue,
-                    baseURL: baseURL,
-                    frameExpansion: frameExpansion,
-                    ordered: ordered,
-                    fromMap: false,
-                    options: options
-                )
-                let asArray: JSON
-                if case .array = expandedValue { asArray = expandedValue }
-                else if case .null = expandedValue {
-                    // §7.1 step 13.7.3: @included that expands to null
-                    // means the input wasn't a node-shaped value (e.g.
-                    // a scalar `"string"`).
-                    throw .other(code: "invalid @included value",
-                                 message: "@included value must expand to one or more node objects")
-                }
-                else { asArray = .array([expandedValue]) }
-                // §7.1 step 13.7.3: each @included entry must be a
-                // node object — not a value object, list, or set.
-                if case .array(let items) = asArray {
-                    for item in items {
-                        guard case .object(let m) = item else {
-                            throw .other(code: "invalid @included value",
-                                         message: "@included entry must be a node object")
-                        }
-                        if m["@value"] != nil || m["@list"] != nil || m["@set"] != nil {
-                            throw .other(code: "invalid @included value",
-                                         message: "@included entry must be a node object, not a value/list/set object")
-                        }
-                    }
-                }
-                if case .array(let existing) = result["@included"] ?? .null,
-                   case .array(let new) = asArray
-                {
-                    result["@included"] = .array(existing + new)
-                } else {
-                    result["@included"] = asArray
-                }
-            } else if expandedKey == "@graph" {
-                let expandedValue = try await expand(
-                    activeContext: ctx,
-                    activeProperty: "@graph",
-                    element: rawValue,
-                    baseURL: baseURL,
-                    frameExpansion: frameExpansion,
-                    ordered: ordered,
-                    fromMap: false,
-                    options: options
-                )
-                let asArray: JSON
-                if case .array = expandedValue { asArray = expandedValue }
-                else { asArray = .array([expandedValue]) }
-                result["@graph"] = asArray
-            } else {
-                // Property-scoped contexts: layer the term's local
-                // @context on top of the current ctx. §7.1 step 13.5.
-                let termDef = ctx.termDefinitions[key]
-                var valueCtx = ctx
-                if let localCtx = termDef?.localContext {
-                    valueCtx = try await processContext(
-                        activeContext: valueCtx,
-                        localContext: localCtx,
-                        baseURL: baseURL,
-                        // Property-scoped contexts override protected
-                        // term defs ([§4.1.11](https://www.w3.org/TR/json-ld11/#protected-term-definitions)).
-                        overrideProtected: true,
-                        options: options
-                    )
-                }
-                let containers = termDef?.containerMapping ?? []
-
-                // §7.1 step 13.9: @graph container. Various
-                // combinations are valid:
-                //  - @graph alone → wrap as {"@graph": [...]}
-                //  - @graph + @index → iterate map, keys become @index
-                //  - @graph + @id → iterate map, keys become @id
-                //  - @graph + @type → iterate map, keys become @type
-                if containers.contains(.graph) {
-                    var out: [JSON] = []
-                    let graphIndexed = containers.contains(.index)
-                    let graphIDed = containers.contains(.id)
-                    let graphTyped = containers.contains(.type)
-
-                    if (graphIndexed || graphIDed || graphTyped),
-                       case .object(let outerMap) = rawValue
-                    {
-                        for innerKey in outerMap.keys.sorted() {
-                            let innerVal = outerMap[innerKey]!
-                            let items: [JSON]
-                            if case .array(let arr) = innerVal { items = arr }
-                            else { items = [innerVal] }
-                            for item in items {
-                                let expanded = try await expand(
-                                    activeContext: valueCtx, activeProperty: key,
-                                    element: item, baseURL: baseURL,
-                                    frameExpansion: frameExpansion, ordered: ordered,
-                                    fromMap: true, options: options
-                                )
-                                // If the expanded item is already
-                                // wrapped in @graph (input had an
-                                // explicit @graph key), unwrap it
-                                // rather than nesting again.
-                                let graphContents: JSON
-                                if case .object(let m) = expanded,
-                                   m.count == 1,
-                                   let inner = m["@graph"]
-                                {
-                                    if case .array = inner { graphContents = inner }
-                                    else { graphContents = .array([inner]) }
-                                } else if case .array = expanded {
-                                    graphContents = expanded
-                                } else if case .null = expanded {
-                                    continue
-                                } else {
-                                    graphContents = .array([expanded])
-                                }
-                                var node: [String: JSON] = ["@graph": graphContents]
-                                if graphIndexed {
-                                    var isNoneInner = innerKey == "@none"
-                                    if let aliasDef = valueCtx.termDefinitions[innerKey],
-                                       aliasDef.iriMapping == "@none"
-                                    { isNoneInner = true }
-                                    if !isNoneInner {
-                                        // Property-valued index: the
-                                        // key becomes a value of the
-                                        // term's @index property.
-                                        if let indexProp = termDef?.indexMapping {
-                                            var d2: [String: Bool] = [:]
-                                            let indexPropIRI: String
-                                            if let r = try? await expandIRI(
-                                                value: indexProp, activeContext: &valueCtx,
-                                                vocab: true, defined: &d2, options: options
-                                            ) { indexPropIRI = r } else { indexPropIRI = indexProp }
-                                            node[indexPropIRI] = .array([.object(["@value": .string(innerKey)])])
-                                        } else {
-                                            node["@index"] = .string(innerKey)
-                                        }
-                                    }
-                                }
-                                if graphIDed {
-                                    var isNoneInner = innerKey == "@none"
-                                    if let aliasDef = valueCtx.termDefinitions[innerKey],
-                                       aliasDef.iriMapping == "@none"
-                                    { isNoneInner = true }
-                                    if !isNoneInner {
-                                        var resolved = innerKey
-                                        if !innerKey.hasPrefix("_:") {
-                                            var d2: [String: Bool] = [:]
-                                            if let r = try? await expandIRI(
-                                                value: innerKey, activeContext: &valueCtx,
-                                                documentRelative: true, defined: &d2,
-                                                options: options
-                                            ) { resolved = r }
-                                        }
-                                        node["@id"] = .string(resolved)
-                                    }
-                                }
-                                if graphTyped {
-                                    var d2: [String: Bool] = [:]
-                                    let expandedT: String
-                                    if let r = try? await expandIRI(
-                                        value: innerKey, activeContext: &valueCtx,
-                                        documentRelative: true, vocab: true,
-                                        defined: &d2, options: options
-                                    ) { expandedT = r } else { expandedT = innerKey }
-                                    node["@type"] = .array([.string(expandedT)])
-                                }
-                                out.append(.object(node))
-                            }
-                        }
-                    } else {
-                        let items: [JSON]
-                        if case .array(let arr) = rawValue { items = arr }
-                        else { items = [rawValue] }
-                        for item in items {
-                            let expanded = try await expand(
-                                activeContext: valueCtx, activeProperty: key,
-                                element: item, baseURL: baseURL,
-                                frameExpansion: frameExpansion, ordered: ordered,
-                                fromMap: false, options: options
-                            )
-                            let graphContents: JSON
-                            if case .array = expanded { graphContents = expanded }
-                            else if case .null = expanded { continue }
-                            else { graphContents = .array([expanded]) }
-                            out.append(.object(["@graph": graphContents]))
-                        }
-                    }
-
-                    if case .array(let existing) = result[expandedKey] ?? .null {
-                        result[expandedKey] = .array(existing + out)
-                    } else {
-                        result[expandedKey] = .array(out)
-                    }
-                    continue
-                }
-
-                // §7.4 step 8: @type: @json means the value is preserved
-                // verbatim as a JSON literal. Wrap and short-circuit
-                // without recursive expansion.
-                if termDef?.typeMapping == "@json" {
-                    let wrapped = JSON.object([
-                        "@value": rawValue,
-                        "@type": .string("@json"),
-                    ])
-                    result[expandedKey] = .array([wrapped])
-                    continue
-                }
-
-                // §7.1 step 13.7: @index container expansion. Each key
-                // of the input map becomes an @index annotation on the
-                // recursively-expanded value. When the term has a
-                // property-valued `@index: "propname"` (1.1), the keys
-                // become VALUES of that property instead of @index.
-                if containers.contains(.index),
-                   case .object(let indexMap) = rawValue
-                {
-                    var out: [JSON] = []
-                    let indexProp = termDef?.indexMapping
-                    var indexPropIRI: String? = nil
-                    var indexPropType: String? = nil
-                    if let indexProp {
-                        var d2: [String: Bool] = [:]
-                        if let expandedProp = try? await expandIRI(
-                            value: indexProp, activeContext: &valueCtx,
-                            vocab: true, defined: &d2, options: options
-                        ) { indexPropIRI = expandedProp }
-                        // Pick up the property's own type-mapping (e.g.
-                        // @id or @vocab) so the index key gets the same
-                        // coercion an inline value would.
-                        indexPropType = valueCtx.termDefinitions[indexProp]?.typeMapping
-                    }
-                    for indexKey in indexMap.keys.sorted() {
-                        let indexValue = indexMap[indexKey]!
-                        var items: [JSON]
-                        if case .array(let arr) = indexValue { items = arr }
-                        else { items = [indexValue] }
-                        for item in items {
-                            let expanded = try await expand(
-                                activeContext: valueCtx,
-                                activeProperty: key,
-                                element: item,
-                                baseURL: baseURL,
-                                frameExpansion: frameExpansion,
-                                ordered: ordered,
-                                fromMap: true,
-                                options: options
-                            )
-                            // For property-valued index, append the
-                            // key as a @value on the named property
-                            // instead of setting @index.
-                            // `@none` (and aliases) skip the index attachment.
-                            var isNoneIndex = indexKey == "@none"
-                            if let aliasDef = valueCtx.termDefinitions[indexKey],
-                               aliasDef.iriMapping == "@none"
-                            { isNoneIndex = true }
-
-                            func attach(_ inner: [String: JSON]) async throws(JSONLD.Error) -> [String: JSON] {
-                                var m = inner
-                                if isNoneIndex { return m }
-                                if let indexPropIRI {
-                                    // §4.6.6 — a value object can't carry
-                                    // arbitrary sibling properties. tpi05:
-                                    // a property-valued index would try to
-                                    // attach the index property to a value
-                                    // object, producing an invalid shape.
-                                    if m["@value"] != nil {
-                                        throw .other(code: "invalid value object",
-                                                     message: "cannot attach property-valued index to a value object")
-                                    }
-                                    // Build the index value, applying
-                                    // @id/@vocab coercion from the
-                                    // property's type-mapping.
-                                    let entry: JSON
-                                    if indexPropType == "@id" {
-                                        var ctxM = valueCtx
-                                        var d2: [String: Bool] = [:]
-                                        if let resolved = try? await expandIRI(
-                                            value: indexKey, activeContext: &ctxM,
-                                            documentRelative: true, defined: &d2,
-                                            options: options
-                                        ) {
-                                            entry = .object(["@id": .string(resolved)])
-                                        } else {
-                                            entry = .object(["@id": .string(indexKey)])
-                                        }
-                                    } else if indexPropType == "@vocab" {
-                                        var ctxM = valueCtx
-                                        var d2: [String: Bool] = [:]
-                                        if let resolved = try? await expandIRI(
-                                            value: indexKey, activeContext: &ctxM,
-                                            documentRelative: true, vocab: true,
-                                            defined: &d2, options: options
-                                        ) {
-                                            entry = .object(["@id": .string(resolved)])
-                                        } else {
-                                            entry = .object(["@id": .string(indexKey)])
-                                        }
-                                    } else {
-                                        entry = .object(["@value": .string(indexKey)])
-                                    }
-                                    if case .array(let existing) = m[indexPropIRI] ?? .null {
-                                        m[indexPropIRI] = .array([entry] + existing)
-                                    } else {
-                                        m[indexPropIRI] = .array([entry])
-                                    }
-                                } else if m["@index"] == nil {
-                                    m["@index"] = .string(indexKey)
-                                }
-                                return m
-                            }
-                            switch expanded {
-                            case .null: continue
-                            case .object(let m):
-                                out.append(.object(try await attach(m)))
-                            case .array(let arr):
-                                for el in arr {
-                                    if case .object(let m) = el {
-                                        out.append(.object(try await attach(m)))
-                                    } else {
-                                        out.append(el)
-                                    }
-                                }
-                            default:
-                                out.append(expanded)
-                            }
-                        }
-                    }
-                    if termDef?.reverseProperty == true {
-                        var reverseAcc: [String: JSON] = [:]
-                        if case .object(let existing) = result["@reverse"] ?? .null {
-                            reverseAcc = existing
-                        }
-                        if case .array(let existingArr) = reverseAcc[expandedKey] ?? .null {
-                            reverseAcc[expandedKey] = .array(existingArr + out)
-                        } else {
-                            reverseAcc[expandedKey] = .array(out)
-                        }
-                        result["@reverse"] = .object(reverseAcc)
-                    } else if case .array(let existing) = result[expandedKey] ?? .null {
-                        result[expandedKey] = .array(existing + out)
-                    } else {
-                        result[expandedKey] = .array(out)
-                    }
-                    continue
-                }
-
-                // §7.1 step 13.7.5: @id container expansion. Each key
-                // of the input map becomes the @id of its inner node
-                // object. Keys that are IRIs/blank-nodes pass through;
-                // others get IRI-expanded against the active context.
-                if containers.contains(.id),
-                   case .object(let idMap) = rawValue
-                {
-                    var out: [JSON] = []
-                    for idKey in idMap.keys.sorted() {
-                        let inner = idMap[idKey]!
-                        let items: [JSON]
-                        if case .array(let arr) = inner { items = arr }
-                        else { items = [inner] }
-                        for item in items {
-                            let expanded = try await expand(
-                                activeContext: valueCtx, activeProperty: key,
-                                element: item, baseURL: baseURL,
-                                frameExpansion: frameExpansion, ordered: ordered,
-                                fromMap: true, options: options
-                            )
-                            // Resolve key against base; if it's _:..., keep.
-                            // `@none` (and aliases for it) skip the
-                            // @id attachment.
-                            var resolvedKey = idKey
-                            var isNone = idKey == "@none"
-                            if let aliasDef = valueCtx.termDefinitions[idKey],
-                               aliasDef.iriMapping == "@none"
-                            { isNone = true }
-                            if !idKey.hasPrefix("_:"), !isNone {
-                                var defs2: [String: Bool] = [:]
-                                if let r = try? await expandIRI(
-                                    value: idKey,
-                                    activeContext: &valueCtx,
-                                    documentRelative: true,
-                                    defined: &defs2,
-                                    options: options
-                                ) { resolvedKey = r }
-                            }
-                            switch expanded {
-                            case .null: continue
-                            case .object(var m):
-                                if m["@id"] == nil, !isNone { m["@id"] = .string(resolvedKey) }
-                                out.append(.object(m))
-                            case .array(let arr):
-                                for el in arr {
-                                    if case .object(var m) = el {
-                                        if m["@id"] == nil, !isNone { m["@id"] = .string(resolvedKey) }
-                                        out.append(.object(m))
-                                    } else {
-                                        out.append(el)
-                                    }
-                                }
-                            default:
-                                out.append(expanded)
-                            }
-                        }
-                    }
-                    // If the term is ALSO a reverse property, route
-                    // the index-map output under @reverse instead of
-                    // directly onto the result.
-                    if termDef?.reverseProperty == true {
-                        var reverseAcc: [String: JSON] = [:]
-                        if case .object(let existing) = result["@reverse"] ?? .null {
-                            reverseAcc = existing
-                        }
-                        if case .array(let existingArr) = reverseAcc[expandedKey] ?? .null {
-                            reverseAcc[expandedKey] = .array(existingArr + out)
-                        } else {
-                            reverseAcc[expandedKey] = .array(out)
-                        }
-                        result["@reverse"] = .object(reverseAcc)
-                    } else if case .array(let existing) = result[expandedKey] ?? .null {
-                        result[expandedKey] = .array(existing + out)
-                    } else {
-                        result[expandedKey] = .array(out)
-                    }
-                    continue
-                }
-
-                // §7.1 step 13.7.6: @type container expansion. Each
-                // key becomes a @type on its inner node.
-                if containers.contains(.type),
-                   case .object(let typeMap) = rawValue
-                {
-                    // jsonld.js expand.js line 896: revert the
-                    // type-scoped context before iterating an @type
-                    // container — the type-scoped def of the term we
-                    // came in on (e.g. an Outer-scoped redefinition
-                    // of `prop`) shouldn't bleed into the new node
-                    // objects under each type-map key.
-                    if let prev = valueCtx.previousContext {
-                        valueCtx = prev.context
-                    }
-                    var out: [JSON] = []
-                    for typeKey in typeMap.keys.sorted() {
-                        let inner = typeMap[typeKey]!
-                        let items: [JSON]
-                        if case .array(let arr) = inner { items = arr }
-                        else { items = [inner] }
-                        for item in items {
-                            var defs2: [String: Bool] = [:]
-                            let expandedType: String
-                            if let r = try? await expandIRI(
-                                value: typeKey, activeContext: &valueCtx,
-                                documentRelative: true, vocab: true,
-                                defined: &defs2, options: options
-                            ) {
-                                expandedType = r
-                            } else {
-                                expandedType = typeKey
-                            }
-
-                            // Activate the type-scoped context for the
-                            // type term, if it has one.
-                            var typeCtx = valueCtx
-                            if let typeDef = valueCtx.termDefinitions[typeKey],
-                               let typeLocalCtx = typeDef.localContext
-                            {
-                                typeCtx = try await processContext(
-                                    activeContext: typeCtx,
-                                    localContext: typeLocalCtx,
-                                    baseURL: baseURL,
-                                    propagate: false,
-                                    options: options
-                                )
-                            }
-
-                            // String items in a @type map are treated
-                            // as @id references (§7.1 step 13.7.6).
-                            // When the term has @type: @vocab the
-                            // string resolves vocab-relative; @id
-                            // (default) uses document-relative.
-                            let effectiveItem: JSON
-                            if case .string(let s) = item {
-                                let isVocab = termDef?.typeMapping == "@vocab"
-                                var d2: [String: Bool] = [:]
-                                var ctxM = typeCtx
-                                let resolved: String
-                                if let r = try? await expandIRI(
-                                    value: s, activeContext: &ctxM,
-                                    documentRelative: !isVocab,
-                                    vocab: isVocab,
-                                    defined: &d2, options: options
-                                ) {
-                                    resolved = r
-                                } else {
-                                    resolved = s
-                                }
-                                effectiveItem = .object(["@id": .string(resolved)])
-                            } else {
-                                effectiveItem = item
-                            }
-                            let expanded = try await expand(
-                                activeContext: typeCtx, activeProperty: key,
-                                element: effectiveItem, baseURL: baseURL,
-                                frameExpansion: frameExpansion, ordered: ordered,
-                                fromMap: true, options: options
-                            )
-                            // @none keys (and aliases) skip the @type attachment.
-                            var isNoneType = typeKey == "@none"
-                            if let aliasDef = valueCtx.termDefinitions[typeKey],
-                               aliasDef.iriMapping == "@none"
-                            { isNoneType = true }
-
-                            func attachType(_ m: [String: JSON]) -> [String: JSON] {
-                                if isNoneType { return m }
-                                var out = m
-                                var types: [JSON] = [.string(expandedType)]
-                                if case .array(let arr) = out["@type"] ?? .null {
-                                    types.append(contentsOf: arr)
-                                } else if let existing = out["@type"] {
-                                    types.append(existing)
-                                }
-                                out["@type"] = .array(types)
-                                return out
-                            }
-                            switch expanded {
-                            case .object(let m):
-                                out.append(.object(attachType(m)))
-                            case .array(let arr):
-                                for el in arr where !el.isNull {
-                                    if case .object(let m) = el {
-                                        out.append(.object(attachType(m)))
-                                    }
-                                }
-                            default: break
-                            }
-                        }
-                    }
-                    if case .array(let existing) = result[expandedKey] ?? .null {
-                        result[expandedKey] = .array(existing + out)
-                    } else {
-                        result[expandedKey] = .array(out)
-                    }
-                    continue
-                }
-
-                // §7.1 step 13.8: @language container expansion. Each
-                // key of the input map becomes the @language tag of
-                // its (string) values.
-                if containers.contains(.language),
-                   case .object(let langMap) = rawValue
-                {
-                    var out: [JSON] = []
-                    for langKey in langMap.keys.sorted() {
-                        let langValue = langMap[langKey]!
-                        var items: [JSON]
-                        if case .array(let arr) = langValue { items = arr }
-                        else { items = [langValue] }
-                        // Term direction overrides context default.
-                        let effectiveDir: TermDefinition.DirectionMapping? = {
-                            if let d = termDef?.directionMapping { return d }
-                            return valueCtx.defaultBaseDirection
-                        }()
-                        // Resolve the language key through term aliases:
-                        // a term whose iri-mapping is `@none` means
-                        // "no language" for the values under that key.
-                        var resolvedLang = langKey
-                        if let aliasDef = valueCtx.termDefinitions[langKey],
-                           aliasDef.iriMapping == "@none"
-                        {
-                            resolvedLang = "@none"
-                        }
-                        for item in items {
-                            // §7.1 step 13.8.6: @language container map
-                            // values must be strings (or null, which
-                            // is permitted and silently dropped — tl001).
-                            // Booleans/numbers/objects throw "invalid
-                            // language map value" (er35).
-                            if case .null = item { continue }
-                            guard case .string(let s) = item else {
-                                throw .other(code: "invalid language map value",
-                                             message: "@language map value must be a string or null")
-                            }
-                            var obj: [String: JSON] = ["@value": .string(s)]
-                            if resolvedLang != "@none" {
-                                obj["@language"] = .string(resolvedLang.lowercased())
-                            }
-                            if let dir = effectiveDir {
-                                switch dir {
-                                case .ltr: obj["@direction"] = .string("ltr")
-                                case .rtl: obj["@direction"] = .string("rtl")
-                                case .null: break
-                                }
-                            }
-                            out.append(.object(obj))
-                        }
-                    }
-                    if case .array(let existing) = result[expandedKey] ?? .null {
-                        result[expandedKey] = .array(existing + out)
-                    } else {
-                        result[expandedKey] = .array(out)
-                    }
-                    continue
-                }
-
-                let expandedValue = try await expand(
-                    activeContext: valueCtx,
-                    activeProperty: key,
-                    element: rawValue,
-                    baseURL: baseURL,
-                    frameExpansion: frameExpansion,
-                    ordered: ordered,
-                    fromMap: false,
-                    options: options
-                )
-
-                if containers.contains(.list) {
-                    // Build the list contents preserving nested-array
-                    // structure: each level of nesting becomes another
-                    // @list wrapper. Recurse into each item ourselves
-                    // rather than relying on the (flattening) array
-                    // recursion in step 3.
-                    func toListContents(_ value: JSON) async throws(JSONLD.Error) -> [JSON] {
-                        if case .array(let items) = value {
-                            var out: [JSON] = []
-                            for item in items {
-                                if case .array = item {
-                                    let inner = try await toListContents(item)
-                                    out.append(.object(["@list": .array(inner)]))
-                                } else {
-                                    let one = try await expand(
-                                        activeContext: valueCtx,
-                                        activeProperty: key,
-                                        element: item,
-                                        baseURL: baseURL,
-                                        frameExpansion: frameExpansion,
-                                        ordered: ordered,
-                                        fromMap: false,
-                                        options: options
-                                    )
-                                    if case .null = one { continue }
-                                    if case .array(let arr) = one { out.append(contentsOf: arr) }
-                                    else { out.append(one) }
-                                }
-                            }
-                            return out
-                        }
-                        let one = try await expand(
-                            activeContext: valueCtx, activeProperty: key,
-                            element: value, baseURL: baseURL,
-                            frameExpansion: frameExpansion, ordered: ordered,
-                            fromMap: false, options: options
-                        )
-                        if case .null = one { return [] }
-                        if case .array(let arr) = one { return arr }
-                        return [one]
-                    }
-
-                    let listEmission: JSON
-                    if case .object(let map) = expandedValue, map["@list"] != nil {
-                        listEmission = .array([expandedValue])
-                    } else if case .array = rawValue {
-                        let contents = try await toListContents(rawValue)
-                        // Note: spec's "list of lists" rule fires only
-                        // in 1.0 processing mode (ter24/ter32). Our
-                        // conformance harness filters out 1.0-mode
-                        // tests, so no validation is needed here.
-                        listEmission = .array([.object(["@list": .array(contents)])])
-                    } else {
-                        let inner: JSON
-                        if case .array = expandedValue { inner = expandedValue }
-                        else if case .null = expandedValue { inner = .array([]) }
-                        else { inner = .array([expandedValue]) }
-                        listEmission = .array([.object(["@list": inner])])
-                    }
-                    // Accumulate when this IRI has been seen already.
-                    if case .array(let existing) = result[expandedKey] ?? .null,
-                       case .array(let new) = listEmission
-                    {
-                        result[expandedKey] = .array(existing + new)
-                    } else {
-                        result[expandedKey] = listEmission
-                    }
-                    continue
-                }
-
-                if case .null = expandedValue { continue }
-                let asArray: JSON
-                if case .array = expandedValue {
-                    asArray = expandedValue
-                } else {
-                    asArray = .array([expandedValue])
-                }
-
-                // Reverse property: accumulate under @reverse instead of
-                // result[expandedKey] directly. §7.1 step 13.13.
-                if termDef?.reverseProperty == true {
-                    // §7.1 step 13.13.4: reverse-property values must
-                    // be node objects — list/set/value objects are
-                    // rejected ("invalid reverse property value" for
-                    // value objects, "invalid reverse property" for
-                    // list objects per er36).
-                    if case .array(let items) = asArray {
-                        for item in items {
-                            if case .object(let m) = item {
-                                if m["@list"] != nil {
-                                    throw .other(code: "invalid reverse property value",
-                                                 message: "reverse-property value cannot be a list object")
-                                }
-                                if m["@value"] != nil {
-                                    throw .other(code: "invalid reverse property value",
-                                                 message: "reverse-property value cannot be a value object")
-                                }
-                            }
-                        }
-                    }
-                    var reverseAcc: [String: JSON]
-                    if case .object(let existing) = result["@reverse"] ?? .null {
-                        reverseAcc = existing
-                    } else {
-                        reverseAcc = [:]
-                    }
-                    if case .array(let existingArr) = reverseAcc[expandedKey] ?? .null,
-                       case .array(let newArr) = asArray
-                    {
-                        reverseAcc[expandedKey] = .array(existingArr + newArr)
-                    } else {
-                        reverseAcc[expandedKey] = asArray
-                    }
-                    result["@reverse"] = .object(reverseAcc)
-                    continue
-                }
-
-                // Accumulate when multiple keys expand to the same IRI
-                // (e.g. a defined term, the vocab fallback for a bare
-                // suffix, and the absolute IRI all collide on one slot).
-                if case .array(let existing) = result[expandedKey] ?? .null,
-                   case .array(let new) = asArray
-                {
-                    result[expandedKey] = .array(existing + new)
-                } else {
-                    result[expandedKey] = asArray
-                }
-            }
-        }
+        try await expandEntries(
+            of: map,
+            into: &result,
+            activeContext: ctx,
+            typeScopedContext: typeScopedContext,
+            activeProperty: activeProperty,
+            baseURL: baseURL,
+            frameExpansion: frameExpansion,
+            ordered: ordered,
+            options: options
+        )
 
         // Free-floating empty result (top-level or under @graph) drops.
-        if result.isEmpty, activeProperty == nil || activeProperty == "@graph" {
+        if result.isEmpty, isFreeFloating {
+            try options.dropped("an empty object")
             return .null
         }
 
-        // Pseudo-value-object cleanup: an object with @language but no
-        // @value (or @type but no @value, etc.) is an invalid value
-        // object and gets dropped. (§7.1 step 15.)
-        if result["@language"] != nil, result["@value"] == nil,
-           result["@id"] == nil, result["@type"] == nil,
-           result["@list"] == nil, result["@set"] == nil,
-           result["@graph"] == nil
-        {
+        // §7.1 step 20: a map that holds only @language says nothing.
+        if result.count == 1, result["@language"] != nil {
+            try options.dropped("an object with only @language")
             return .null
         }
 
@@ -1296,7 +228,10 @@ extension JSONLD {
                 if case .array(let arr) = result["@type"] ?? .null,
                    arr.contains(.string("@json"))
                 { isJSON = true }
-                if !isJSON { return .null }
+                if !isJSON {
+                    try options.dropped("a null @value for \(activeProperty ?? "the document")")
+                    return .null
+                }
             }
         }
 
@@ -1305,6 +240,7 @@ extension JSONLD {
         if let setValue = result["@set"] {
             let allowed: Set<String> = ["@set", "@index"]
             if result.keys.allSatisfy({ allowed.contains($0) }) {
+                if result["@index"] != nil { try options.dropped("@index next to @set") }
                 return setValue
             }
             // @set with disallowed siblings (e.g. `@set` + `@id`) →
@@ -1327,28 +263,15 @@ extension JSONLD {
         // only at the top level (or under `@graph`) — at non-top-level
         // depths the spec keeps `{@id: null}` so the property slot
         // survives (t0122: `vocab/ignoreme: [{@id: null}]`).
-        if result.keys.count == 1, case .some(.null) = result["@id"],
-           activeProperty == nil || activeProperty == "@graph"
-        {
-            return .null
-        }
-        if activeProperty == nil || activeProperty == "@graph" {
+        if isFreeFloating {
             if result.keys.count == 1 && result["@id"] != nil {
+                try options.dropped("an object with only @id")
                 return .null
             }
             // Value-object that's free-floating → dropped.
-            if result["@value"] != nil {
-                let onlyValue = result.keys.allSatisfy { $0 == "@value" }
-                if onlyValue { return .null }
-            }
-            // Top-level @graph with only @graph (and possibly @index)
-            // — unwrap. A named graph (has @id) is preserved as a
-            // graph object. (§7.1 step 18.)
-            if let graph = result["@graph"],
-               result["@id"] == nil,
-               result.keys.allSatisfy({ ["@graph", "@index"].contains($0) })
-            {
-                return graph
+            if result["@value"] != nil, result.count == 1 {
+                try options.dropped("a value that belongs to no property")
+                return .null
             }
         }
 
@@ -1452,7 +375,886 @@ extension JSONLD {
             }
         }
 
+        // Free-floating values and lists belong to no node.
+        if isFreeFloating, result["@value"] != nil || result["@list"] != nil {
+            try options.dropped("a value or list that belongs to no property")
+            return .null
+        }
+
         return .object(result)
+    }
+    /// §7.1 steps 13 and 14: expand every entry of `map` into `result`.
+    ///
+    /// `@nest` calls this again with the same `result`, so nested entries
+    /// follow the same rules as the entries around them.
+    private static func expandEntries(
+        of map: [String: JSON],
+        into result: inout [String: JSON],
+        activeContext: ActiveContext,
+        typeScopedContext: ActiveContext,
+        activeProperty: String?,
+        baseURL: URL?,
+        frameExpansion: Bool,
+        ordered: Bool,
+        options: Options
+    ) async throws(JSONLD.Error) {
+        var ctx = activeContext
+        var defined: [String: Bool] = [:]
+
+        // Iteration order: process @nest LAST so its inner properties
+        // accumulate after the outer node's own properties. Source
+        // order would be the strict-spec answer but Swift's
+        // `[String: JSON]` doesn't preserve it.
+        let sortedKeys = map.keys.sorted { a, b in
+            let aNest = a == "@nest" || (ctx.termDefinitions.exact(a)?.iriMapping == "@nest")
+            let bNest = b == "@nest" || (ctx.termDefinitions.exact(b)?.iriMapping == "@nest")
+            if aNest != bNest { return !aNest }
+            return a < b
+        }
+        for key in sortedKeys {
+            let rawValue = map[key]!
+
+            let expandedKey = try await expandIRI(
+                value: key,
+                activeContext: &ctx,
+                vocab: true,
+                localContext: nil,
+                defined: &defined,
+                options: options
+            )
+
+            guard let expandedKey, expandedKey.contains(":") || Keyword(rawValue: expandedKey) != nil else {
+                // Drop terms that don't resolve to a keyword or
+                // absolute IRI — or, in safe mode, refuse to, so the
+                // caller never hashes a document with uncovered keys.
+                try options.dropped("key '\(key)', which does not expand to a keyword or absolute IRI,", code: "invalid property")
+                continue
+            }
+
+            // §7.1 step 13.4.2: two entries that expand to the same
+            // keyword collide. `@type`, `@included` and `@reverse`
+            // accumulate instead.
+            if Keyword(rawValue: expandedKey) != nil, result[expandedKey] != nil,
+               !["@type", "@included", "@reverse"].contains(expandedKey)
+            {
+                throw .other(code: "colliding keywords",
+                             message: "more than one entry expands to \(expandedKey)")
+            }
+
+            // Handle @id, @type, @value as special positions; otherwise
+            // recurse on the value with the term's active property.
+            if expandedKey == "@id" {
+                // §7.1 step 13.4.3: @id value must be a string. Non-
+                // strings are `invalid @id value`. A null has no effect.
+                switch rawValue {
+                case .null:
+                    try options.dropped("a null @id")
+                case .string(let s):
+                    var defs: [String: Bool] = [:]
+                    let resolved = try await expandIRI(
+                        value: s,
+                        activeContext: &ctx,
+                        documentRelative: true,
+                        defined: &defs,
+                        options: options
+                    )
+                    if let resolved {
+                        result["@id"] = .string(resolved)
+                    } else {
+                        try options.dropped("the @id '\(s)'")
+                        if hasKeywordForm(s) {
+                            // §5.3 step 3: a keyword-form string that
+                            // isn't a real keyword resolves to null but
+                            // is still emitted as @id (jsonld.js does
+                            // this — the @id slot persists as null).
+                            result["@id"] = .null
+                        }
+                    }
+                default:
+                    throw .other(code: "invalid @id value",
+                                 message: "@id value must be a string")
+                }
+            } else if expandedKey == "@type" {
+                let typeValues: [JSON]
+                switch rawValue {
+                case .string: typeValues = [rawValue]
+                case .array(let arr): typeValues = arr
+                default:
+                    // §7.1: bare @type values that aren't strings or
+                    // arrays of strings are invalid.
+                    throw .other(code: "invalid type value",
+                                 message: "@type value must be a string or array of strings")
+                }
+                if typeValues.isEmpty { try options.dropped("an empty @type") }
+                var expandedTypes: [JSON] = []
+                for item in typeValues {
+                    guard case .string(let t) = item else {
+                        throw .other(code: "invalid type value",
+                                     message: "@type array entry must be a string")
+                    }
+                    var defs: [String: Bool] = [:]
+                    // §7.1 step 13.4.1.2: expand @type values against
+                    // the type-scoped context (pre-activation), not
+                    // the activated context — keeps type names like
+                    // "B" resolving against the outer @vocab even
+                    // when the type-scoped @context nullifies vocab.
+                    var typeCtxCopy = typeScopedContext
+                    if let r = try await expandIRI(
+                        value: t,
+                        activeContext: &typeCtxCopy,
+                        documentRelative: true,
+                        vocab: true,
+                        defined: &defs,
+                        options: options
+                    ) {
+                        try checkTypeSource(r, key: key, options: options)
+                        expandedTypes.append(.string(r))
+                    } else {
+                        try options.dropped("the @type '\(t)'")
+                    }
+                }
+                if !expandedTypes.isEmpty {
+                    // Accumulate (so aliases like `type` and the literal
+                    // `@type` both contribute to one merged array).
+                    var merged: [JSON] = []
+                    if case .array(let existing) = result["@type"] ?? .null { merged = existing }
+                    result["@type"] = .array(merged + expandedTypes)
+                }
+            } else if expandedKey == "@value" {
+                result["@value"] = rawValue
+            } else if expandedKey == "@language" {
+                if case .string(let s) = rawValue {
+                    result["@language"] = .string(s.lowercased())
+                } else {
+                    result["@language"] = rawValue
+                }
+            } else if expandedKey == "@direction" || expandedKey == "@index" {
+                // §7.1 step 13.4.x: @index value must be a string.
+                if expandedKey == "@index" {
+                    if case .string = rawValue {} else {
+                        throw .other(code: "invalid @index value",
+                                     message: "@index value must be a string")
+                    }
+                }
+                result[expandedKey] = rawValue
+            } else if expandedKey == "@nest" {
+                // §7.1 step 14: @nest keys are unwrapped — their
+                // inner keys merge into the surrounding node object.
+                // When the original key was a `@nest`-aliased term,
+                // any property-scoped @context on that term applies
+                // to the inner properties.
+                var nestCtx = ctx
+                if let nestLocalCtx = ctx.termDefinitions.exact(key)?.localContext {
+                    nestCtx = try await processContext(
+                        activeContext: nestCtx,
+                        localContext: nestLocalCtx,
+                        baseURL: baseURL,
+                        overrideProtected: true,
+                        options: options
+                    )
+                }
+                let items: [JSON]
+                if case .array(let arr) = rawValue { items = arr }
+                else { items = [rawValue] }
+                if items.isEmpty { try options.dropped("an empty @nest") }
+                for item in items {
+                    // @nest is for nested NODE-shape structure:
+                    // primitives and value objects are rejected.
+                    guard case .object(let inner) = item else {
+                        throw .other(code: "invalid @nest value",
+                                     message: "@nest value must be a map or array of maps")
+                    }
+                    if inner.isEmpty { try options.dropped("an empty @nest") }
+                    for innerKey in inner.keys {
+                        var defs: [String: Bool] = [:]
+                        let expandedInner = try await expandIRI(
+                            value: innerKey, activeContext: &nestCtx,
+                            vocab: true, defined: &defs, options: options
+                        )
+                        if expandedInner == "@value" {
+                            throw .other(code: "invalid @nest value",
+                                         message: "@nest value cannot be a value object")
+                        }
+                    }
+                    try await expandEntries(
+                        of: inner,
+                        into: &result,
+                        activeContext: nestCtx,
+                        typeScopedContext: typeScopedContext,
+                        activeProperty: activeProperty,
+                        baseURL: baseURL,
+                        frameExpansion: frameExpansion,
+                        ordered: ordered,
+                        options: options
+                    )
+                }
+            } else if expandedKey == "@reverse" {
+                // §7.1 step 13.10: @reverse key. Inner keys whose term
+                // is itself a reverse property cancel out — their
+                // values become FORWARD properties on the outer node.
+                // Other inner keys accumulate under the @reverse map.
+                guard case .object(let reverseMap) = rawValue else {
+                    throw .other(code: "invalid @reverse value",
+                                 message: "@reverse value must be a map")
+                }
+                if reverseMap.isEmpty { try options.dropped("an empty @reverse") }
+                for rk in reverseMap.keys.sorted() {
+                    var rdefs: [String: Bool] = [:]
+                    let revExpanded = try await expandIRI(
+                        value: rk,
+                        activeContext: &ctx,
+                        vocab: true,
+                        defined: &rdefs,
+                        options: options
+                    )
+                    // §7.1 step 13.10.1: @reverse map keys are property
+                    // IRIs — keywords and their aliases are invalid
+                    // (ter25's `@reverse: {@id: …}`).
+                    if let revExpanded, Keyword(rawValue: revExpanded) != nil {
+                        throw .other(code: "invalid reverse property map",
+                                     message: "@reverse map cannot contain keyword \(revExpanded)")
+                    }
+                    guard let revExpanded, revExpanded.contains(":") else {
+                        try options.dropped("key '\(rk)' inside @reverse", code: "invalid property")
+                        continue
+                    }
+                    var options = options
+                    if saysNothing(reverseMap[rk]!) {
+                        try checkProperty(revExpanded, key: rk, options: options)
+                        options.safeMode = false
+                    }
+                    let expandedValue = try await expand(
+                        activeContext: ctx,
+                        activeProperty: rk,
+                        element: reverseMap[rk]!,
+                        baseURL: baseURL,
+                        frameExpansion: frameExpansion,
+                        ordered: ordered,
+                        fromMap: false,
+                        options: options
+                    )
+                    if case .null = expandedValue { continue }
+                    let items = arrayed(expandedValue)
+
+                    // Detect double-reverse: if the term `rk` is itself
+                    // a reverse-property term, its expanded IRI lands
+                    // as a FORWARD property on the outer result.
+                    if ctx.termDefinitions.exact(rk)?.reverseProperty == true {
+                        try checkReverseValues(items)
+                        try append(items, to: revExpanded, in: &result, key: rk, options: options)
+                    } else {
+                        try appendReverse(items, to: revExpanded, in: &result, key: rk, options: options)
+                    }
+                }
+            } else if expandedKey == "@list" || expandedKey == "@set" {
+                // An array directly inside `@list` is a nested list only
+                // for a `@container: @list` term; anywhere else its
+                // brackets have no meaning and its items are merged.
+                if expandedKey == "@list", case .array(let items) = rawValue,
+                   items.contains(where: { if case .array = $0 { return true } else { return false } }),
+                   activeProperty.flatMap({ ctx.termDefinitions.exact($0) })?.containerMapping.contains(.list) != true
+                {
+                    try options.dropped("the grouping of an array inside @list")
+                }
+                if expandedKey == "@list", case .array(let items) = rawValue, items.contains(.null) {
+                    try options.dropped("a null inside @list")
+                }
+                let expandedValue = try await expand(
+                    activeContext: ctx,
+                    activeProperty: activeProperty,
+                    element: rawValue,
+                    baseURL: baseURL,
+                    frameExpansion: frameExpansion,
+                    ordered: ordered,
+                    fromMap: false,
+                    options: options
+                )
+                // Note: the spec's "list of lists" rule is checked at
+                // the `@container: @list` coercion site, not on raw
+                // `@list: [...]` keyword forms — flatten/compact may
+                // pass already-expanded input through this branch with
+                // nested @lists that the original expand already
+                // validated (tli01/li02 etc.).
+                if case .null = expandedValue { result[expandedKey] = .array([]) }
+                else { result[expandedKey] = .array(arrayed(expandedValue)) }
+            } else if expandedKey == "@included" {
+                let expandedValue = try await expand(
+                    activeContext: ctx,
+                    activeProperty: nil,
+                    element: rawValue,
+                    baseURL: baseURL,
+                    frameExpansion: frameExpansion,
+                    ordered: ordered,
+                    fromMap: false,
+                    options: options
+                )
+                if case .null = expandedValue {
+                    // §7.1 step 13.7.3: @included that expands to null
+                    // means the input wasn't a node-shaped value (e.g.
+                    // a scalar `"string"`).
+                    throw .other(code: "invalid @included value",
+                                 message: "@included value must expand to one or more node objects")
+                }
+                let items = arrayed(expandedValue)
+                // §7.1 step 13.7.3: each @included entry must be a
+                // node object — not a value object, list, or set.
+                for item in items {
+                    guard case .object(let m) = item else {
+                        throw .other(code: "invalid @included value",
+                                     message: "@included entry must be a node object")
+                    }
+                    if m["@value"] != nil || m["@list"] != nil || m["@set"] != nil {
+                        throw .other(code: "invalid @included value",
+                                     message: "@included entry must be a node object, not a value/list/set object")
+                    }
+                }
+                try append(items, to: "@included", in: &result, key: key, options: options)
+            } else if expandedKey == "@graph" {
+                let expandedValue = try await expand(
+                    activeContext: ctx,
+                    activeProperty: "@graph",
+                    element: rawValue,
+                    baseURL: baseURL,
+                    frameExpansion: frameExpansion,
+                    ordered: ordered,
+                    fromMap: false,
+                    options: options
+                )
+                if case .null = expandedValue { result["@graph"] = .array([]) }
+                else { result["@graph"] = .array(arrayed(expandedValue)) }
+            } else {
+                // Any other keyword (`@none`, `@default`, `@vocab`, …) has
+                // no meaning as an entry of a node or value object.
+                if Keyword(rawValue: expandedKey) != nil {
+                    try options.dropped("key '\(key)', the keyword \(expandedKey),", code: "invalid property")
+                }
+
+                // Property-scoped contexts: layer the term's local
+                // @context on top of the current ctx. §7.1 step 13.5.
+                let termDef = ctx.termDefinitions.exact(key)
+                var valueCtx = ctx
+                if let localCtx = termDef?.localContext {
+                    valueCtx = try await processContext(
+                        activeContext: valueCtx,
+                        localContext: localCtx,
+                        baseURL: baseURL,
+                        // Property-scoped contexts override protected
+                        // term defs ([§4.1.11](https://www.w3.org/TR/json-ld11/#protected-term-definitions)).
+                        overrideProtected: true,
+                        options: options
+                    )
+                }
+                let containers = termDef?.containerMapping ?? []
+
+                // A property without values means the same as no property,
+                // so leaving it out loses nothing. An empty list is a value.
+                var options = options
+                if saysNothing(rawValue), !containers.contains(.list) || rawValue == .null {
+                    try checkProperty(expandedKey, key: key, options: options)
+                    options.safeMode = false
+                }
+
+                // §7.1 step 13.9: @graph container. Various
+                // combinations are valid:
+                //  - @graph alone → wrap as {"@graph": [...]}
+                //  - @graph + @index → iterate map, keys become @index
+                //  - @graph + @id → iterate map, keys become @id
+                //  - @graph + @type → iterate map, keys become @type
+                if containers.contains(.graph) {
+                    var out: [JSON] = []
+                    let graphIndexed = containers.contains(.index)
+                    let graphIDed = containers.contains(.id)
+                    let graphTyped = containers.contains(.type)
+
+                    if (graphIndexed || graphIDed || graphTyped),
+                       case .object(let outerMap) = rawValue
+                    {
+                        for innerKey in outerMap.keys.sorted() {
+                            let isNone = try isNoneKey(innerKey, context: valueCtx, options: options)
+                            for item in try mapItems(outerMap[innerKey]!, key: innerKey, options: options) {
+                                let expanded = try await expand(
+                                    activeContext: valueCtx, activeProperty: key,
+                                    element: item, baseURL: baseURL,
+                                    frameExpansion: frameExpansion, ordered: ordered,
+                                    fromMap: true, options: options
+                                )
+                                // If the expanded item is already
+                                // wrapped in @graph (input had an
+                                // explicit @graph key), unwrap it
+                                // rather than nesting again.
+                                let graphContents: JSON
+                                if case .object(let m) = expanded,
+                                   m.count == 1,
+                                   let inner = m["@graph"]
+                                {
+                                    graphContents = .array(arrayed(inner))
+                                } else if case .null = expanded {
+                                    continue
+                                } else {
+                                    graphContents = .array(arrayed(expanded))
+                                }
+                                var node: [String: JSON] = ["@graph": graphContents]
+                                if graphIndexed, !isNone {
+                                    // Property-valued index: the
+                                    // key becomes a value of the
+                                    // term's @index property.
+                                    if let indexProp = termDef?.indexMapping {
+                                        var d2: [String: Bool] = [:]
+                                        let indexPropIRI = try await expandIRI(
+                                            value: indexProp, activeContext: &valueCtx,
+                                            vocab: true, defined: &d2, options: options
+                                        ) ?? indexProp
+                                        node[indexPropIRI] = .array([.object(["@value": .string(innerKey)])])
+                                    } else {
+                                        node["@index"] = .string(innerKey)
+                                    }
+                                }
+                                if graphIDed, !isNone {
+                                    node["@id"] = .string(try await expandMapID(innerKey, context: &valueCtx, options: options))
+                                }
+                                if graphTyped {
+                                    var d2: [String: Bool] = [:]
+                                    let expandedT = try await expandIRI(
+                                        value: innerKey, activeContext: &valueCtx,
+                                        documentRelative: true, vocab: true,
+                                        defined: &d2, options: options
+                                    ) ?? innerKey
+                                    try checkTypeSource(expandedT, key: key, options: options)
+                                    node["@type"] = .array([.string(expandedT)])
+                                }
+                                out.append(.object(node))
+                            }
+                        }
+                    } else {
+                        let items: [JSON]
+                        if case .array(let arr) = rawValue { items = arr }
+                        else { items = [rawValue] }
+                        for item in items {
+                            if case .null = item { continue }
+                            let expanded = try await expand(
+                                activeContext: valueCtx, activeProperty: key,
+                                element: item, baseURL: baseURL,
+                                frameExpansion: frameExpansion, ordered: ordered,
+                                fromMap: false, options: options
+                            )
+                            if case .null = expanded { continue }
+                            out.append(.object(["@graph": .array(arrayed(expanded))]))
+                        }
+                    }
+
+                    try append(out, to: expandedKey, in: &result, key: key, options: options)
+                    continue
+                }
+
+                // §7.4 step 8: @type: @json means the value is preserved
+                // verbatim as a JSON literal. Wrap and short-circuit
+                // without recursive expansion.
+                if termDef?.typeMapping == "@json" {
+                    let wrapped = JSON.object([
+                        "@value": rawValue,
+                        "@type": .string("@json"),
+                    ])
+                    try append([wrapped], to: expandedKey, in: &result, key: key, options: options)
+                    continue
+                }
+
+                // §7.1 step 13.7: @index container expansion. Each key
+                // of the input map becomes an @index annotation on the
+                // recursively-expanded value. When the term has a
+                // property-valued `@index: "propname"` (1.1), the keys
+                // become VALUES of that property instead of @index.
+                if containers.contains(.index),
+                   case .object(let indexMap) = rawValue
+                {
+                    var out: [JSON] = []
+                    var indexPropIRI: String? = nil
+                    var indexPropType: String? = nil
+                    if let indexProp = termDef?.indexMapping {
+                        var d2: [String: Bool] = [:]
+                        indexPropIRI = try await expandIRI(
+                            value: indexProp, activeContext: &valueCtx,
+                            vocab: true, defined: &d2, options: options
+                        )
+                        // Pick up the property's own type-mapping (e.g.
+                        // @id or @vocab) so the index key gets the same
+                        // coercion an inline value would.
+                        indexPropType = valueCtx.termDefinitions.exact(indexProp)?.typeMapping
+                    }
+                    for indexKey in indexMap.keys.sorted() {
+                        // `@none` (and aliases) skip the index attachment.
+                        let isNone = try isNoneKey(indexKey, context: valueCtx, options: options)
+                        for item in try mapItems(indexMap[indexKey]!, key: indexKey, options: options) {
+                            let expanded = try await expand(
+                                activeContext: valueCtx,
+                                activeProperty: key,
+                                element: item,
+                                baseURL: baseURL,
+                                frameExpansion: frameExpansion,
+                                ordered: ordered,
+                                fromMap: true,
+                                options: options
+                            )
+                            if case .null = expanded { continue }
+                            for element in arrayed(expanded) {
+                                guard case .object(var m) = element, !isNone else {
+                                    out.append(element)
+                                    continue
+                                }
+                                if let indexPropIRI {
+                                    // §4.6.6 — a value object can't carry
+                                    // arbitrary sibling properties. tpi05:
+                                    // a property-valued index would try to
+                                    // attach the index property to a value
+                                    // object, producing an invalid shape.
+                                    if m["@value"] != nil {
+                                        throw .other(code: "invalid value object",
+                                                     message: "cannot attach property-valued index to a value object")
+                                    }
+                                    // Build the index value, applying
+                                    // @id/@vocab coercion from the
+                                    // property's type-mapping.
+                                    let entry: JSON
+                                    if indexPropType == "@id" || indexPropType == "@vocab" {
+                                        var d2: [String: Bool] = [:]
+                                        let resolved = try await expandIRI(
+                                            value: indexKey, activeContext: &valueCtx,
+                                            documentRelative: true, vocab: indexPropType == "@vocab",
+                                            defined: &d2, options: options
+                                        )
+                                        entry = .object(["@id": .string(resolved ?? indexKey)])
+                                    } else {
+                                        entry = .object(["@value": .string(indexKey)])
+                                    }
+                                    let existing = m.removeValue(forKey: indexPropIRI).map(arrayed) ?? []
+                                    m[indexPropIRI] = .array([entry] + existing)
+                                } else if m["@index"] == nil {
+                                    m["@index"] = .string(indexKey)
+                                } else {
+                                    try options.dropped("the map key '\(indexKey)' over a value with its own @index")
+                                }
+                                out.append(.object(m))
+                            }
+                        }
+                    }
+                    if termDef?.reverseProperty == true {
+                        try appendReverse(out, to: expandedKey, in: &result, key: key, options: options)
+                    } else {
+                        try append(out, to: expandedKey, in: &result, key: key, options: options)
+                    }
+                    continue
+                }
+
+                // §7.1 step 13.7.5: @id container expansion. Each key
+                // of the input map becomes the @id of its inner node
+                // object. Keys that are IRIs/blank-nodes pass through;
+                // others get IRI-expanded against the active context.
+                if containers.contains(.id),
+                   case .object(let idMap) = rawValue
+                {
+                    var out: [JSON] = []
+                    for idKey in idMap.keys.sorted() {
+                        // `@none` (and aliases for it) skip the @id attachment.
+                        let isNone = try isNoneKey(idKey, context: valueCtx, options: options)
+                        let resolvedKey = isNone
+                            ? idKey
+                            : try await expandMapID(idKey, context: &valueCtx, options: options)
+                        for item in try mapItems(idMap[idKey]!, key: idKey, options: options) {
+                            let expanded = try await expand(
+                                activeContext: valueCtx, activeProperty: key,
+                                element: item, baseURL: baseURL,
+                                frameExpansion: frameExpansion, ordered: ordered,
+                                fromMap: true, options: options
+                            )
+                            if case .null = expanded { continue }
+                            for element in arrayed(expanded) {
+                                guard case .object(var m) = element, !isNone else {
+                                    out.append(element)
+                                    continue
+                                }
+                                if case .string(let own) = m["@id"] ?? .null {
+                                    if !own.isIdentical(to: resolvedKey) {
+                                        try options.dropped("the map key '\(idKey)' over a node with its own @id")
+                                    }
+                                } else {
+                                    m["@id"] = .string(resolvedKey)
+                                }
+                                out.append(.object(m))
+                            }
+                        }
+                    }
+                    // If the term is ALSO a reverse property, route
+                    // the index-map output under @reverse instead of
+                    // directly onto the result.
+                    if termDef?.reverseProperty == true {
+                        try appendReverse(out, to: expandedKey, in: &result, key: key, options: options)
+                    } else {
+                        try append(out, to: expandedKey, in: &result, key: key, options: options)
+                    }
+                    continue
+                }
+
+                // §7.1 step 13.7.6: @type container expansion. Each
+                // key becomes a @type on its inner node.
+                if containers.contains(.type),
+                   case .object(let typeMap) = rawValue
+                {
+                    // jsonld.js expand.js line 896: revert the
+                    // type-scoped context before iterating an @type
+                    // container — the type-scoped def of the term we
+                    // came in on (e.g. an Outer-scoped redefinition
+                    // of `prop`) shouldn't bleed into the new node
+                    // objects under each type-map key.
+                    if let prev = valueCtx.previousContext {
+                        valueCtx = prev.context
+                    }
+                    var out: [JSON] = []
+                    for typeKey in typeMap.keys.sorted() {
+                        // @none keys (and aliases) skip the @type attachment.
+                        let isNone = try isNoneKey(typeKey, context: valueCtx, options: options)
+                        var defs2: [String: Bool] = [:]
+                        let expandedType = try await expandIRI(
+                            value: typeKey, activeContext: &valueCtx,
+                            documentRelative: true, vocab: true,
+                            defined: &defs2, options: options
+                        ) ?? typeKey
+                        if !isNone { try checkTypeSource(expandedType, key: key, options: options) }
+
+                        for item in try mapItems(typeMap[typeKey]!, key: typeKey, options: options) {
+                            // Activate the type-scoped context for the
+                            // type term, if it has one.
+                            var typeCtx = valueCtx
+                            if let typeLocalCtx = valueCtx.termDefinitions.exact(typeKey)?.localContext {
+                                typeCtx = try await processContext(
+                                    activeContext: typeCtx,
+                                    localContext: typeLocalCtx,
+                                    baseURL: baseURL,
+                                    propagate: false,
+                                    options: options
+                                )
+                            }
+
+                            // String items in a @type map are treated
+                            // as @id references (§7.1 step 13.7.6).
+                            // When the term has @type: @vocab the
+                            // string resolves vocab-relative; @id
+                            // (default) uses document-relative.
+                            let effectiveItem: JSON
+                            if case .string(let s) = item {
+                                let isVocab = termDef?.typeMapping == "@vocab"
+                                var d2: [String: Bool] = [:]
+                                var ctxM = typeCtx
+                                let resolved = try await expandIRI(
+                                    value: s, activeContext: &ctxM,
+                                    documentRelative: !isVocab,
+                                    vocab: isVocab,
+                                    defined: &d2, options: options
+                                ) ?? s
+                                effectiveItem = .object(["@id": .string(resolved)])
+                            } else {
+                                effectiveItem = item
+                            }
+                            let expanded = try await expand(
+                                activeContext: typeCtx, activeProperty: key,
+                                element: effectiveItem, baseURL: baseURL,
+                                frameExpansion: frameExpansion, ordered: ordered,
+                                fromMap: true, options: options
+                            )
+                            if case .null = expanded { continue }
+                            for element in arrayed(expanded) {
+                                guard case .object(var m) = element else {
+                                    try options.dropped("a value that is not a node under the type key '\(typeKey)'")
+                                    continue
+                                }
+                                if !isNone {
+                                    let existing = m["@type"].map(arrayed) ?? []
+                                    m["@type"] = .array([.string(expandedType)] + existing)
+                                }
+                                out.append(.object(m))
+                            }
+                        }
+                    }
+                    try append(out, to: expandedKey, in: &result, key: key, options: options)
+                    continue
+                }
+
+                // §7.1 step 13.8: @language container expansion. Each
+                // key of the input map becomes the @language tag of
+                // its (string) values.
+                if containers.contains(.language),
+                   case .object(let langMap) = rawValue
+                {
+                    var out: [JSON] = []
+                    // Term direction overrides context default.
+                    let effectiveDir = termDef?.directionMapping ?? valueCtx.defaultBaseDirection
+                    for langKey in langMap.keys.sorted() {
+                        // A term whose iri-mapping is `@none` means
+                        // "no language" for the values under that key.
+                        let isNone = try isNoneKey(langKey, context: valueCtx, options: options)
+                        for item in try mapItems(langMap[langKey]!, key: langKey, options: options) {
+                            // §7.1 step 13.8.6: @language container map
+                            // values must be strings (or null, which
+                            // is permitted and dropped — tl001).
+                            // Booleans/numbers/objects throw "invalid
+                            // language map value" (er35).
+                            if case .null = item {
+                                try options.dropped("a null value under the language key '\(langKey)'")
+                                continue
+                            }
+                            guard case .string(let s) = item else {
+                                throw .other(code: "invalid language map value",
+                                             message: "@language map value must be a string or null")
+                            }
+                            var obj: [String: JSON] = ["@value": .string(s)]
+                            if !isNone {
+                                obj["@language"] = .string(langKey.lowercased())
+                            }
+                            switch effectiveDir {
+                            case .ltr: obj["@direction"] = .string("ltr")
+                            case .rtl: obj["@direction"] = .string("rtl")
+                            case .null, nil: break
+                            }
+                            out.append(.object(obj))
+                        }
+                    }
+                    try append(out, to: expandedKey, in: &result, key: key, options: options)
+                    continue
+                }
+
+                let expandedValue = try await expand(
+                    activeContext: valueCtx,
+                    activeProperty: key,
+                    element: rawValue,
+                    baseURL: baseURL,
+                    frameExpansion: frameExpansion,
+                    ordered: ordered,
+                    fromMap: false,
+                    options: options
+                )
+                if case .null = expandedValue { continue }
+
+                if containers.contains(.list) {
+                    // Nested arrays are already nested lists here. The
+                    // spec's "list of lists" rule fires only in 1.0
+                    // processing mode (ter24/ter32).
+                    let list: JSON
+                    if case .object(let m) = expandedValue, m["@list"] != nil {
+                        list = expandedValue
+                    } else {
+                        list = .object(["@list": .array(arrayed(expandedValue))])
+                    }
+                    try append([list], to: expandedKey, in: &result, key: key, options: options)
+                    continue
+                }
+
+                // Reverse property: accumulate under @reverse instead of
+                // result[expandedKey] directly. §7.1 step 13.13.
+                if termDef?.reverseProperty == true {
+                    try appendReverse(arrayed(expandedValue), to: expandedKey, in: &result, key: key, options: options)
+                    continue
+                }
+
+                // Accumulate when multiple keys expand to the same IRI
+                // (e.g. a defined term, the vocab fallback for a bare
+                // suffix, and the absolute IRI all collide on one slot).
+                try append(arrayed(expandedValue), to: expandedKey, in: &result, key: key, options: options)
+            }
+        }
+    }
+
+    /// `value` itself when it is an array, otherwise an array of it.
+    private static func arrayed(_ value: JSON) -> [JSON] {
+        if case .array(let items) = value { return items }
+        return [value]
+    }
+
+    /// True for null, and for an array that is empty or holds only nulls.
+    private static func saysNothing(_ value: JSON) -> Bool {
+        arrayed(value).allSatisfy { $0 == .null }
+    }
+
+    /// A property with values is checked when they become quads. Without
+    /// any, this is the last place that sees it.
+    private static func checkProperty(_ iri: String, key: String, options: Options) throws(JSONLD.Error) {
+        guard RDFTerm.isWellFormedIRI(iri) else {
+            try options.dropped("key '\(key)', which does not expand to a well-formed IRI,", code: "invalid property")
+            return
+        }
+    }
+
+    /// The values under one key of a container map.
+    private static func mapItems(_ value: JSON, key: String, options: Options) throws(JSONLD.Error) -> [JSON] {
+        let items = arrayed(value)
+        if items.isEmpty { try options.dropped("the map key '\(key)' over an empty array") }
+        return items
+    }
+
+    /// True when a container-map key means "no key": `@none` or an alias.
+    private static func isNoneKey(_ key: String, context: ActiveContext, options: Options) throws(JSONLD.Error) -> Bool {
+        if key == "@none" { return true }
+        guard context.termDefinitions.exact(key)?.iriMapping == "@none" else { return false }
+        try options.dropped("the map key '\(key)', an alias of @none,")
+        return true
+    }
+
+    /// Expands a key of an `@id` container map.
+    private static func expandMapID(
+        _ key: String, context: inout ActiveContext, options: Options
+    ) async throws(JSONLD.Error) -> String {
+        if key.hasPrefix("_:") { return key }
+        var defs: [String: Bool] = [:]
+        return try await expandIRI(
+            value: key, activeContext: &context,
+            documentRelative: true, defined: &defs, options: options
+        ) ?? key
+    }
+
+    /// `allowRelativeTypes` covers values of a literal `@type` key only.
+    /// Through an alias or a type map, any term of the document could
+    /// carry text that the canonical form leaves out.
+    private static func checkTypeSource(_ iri: String, key: String, options: Options) throws(JSONLD.Error) {
+        if options.allowRelativeTypes, key != "@type", RDFTerm.isRelativeType(iri) {
+            try options.dropped("the relative type '\(iri)' of key '\(key)'")
+        }
+    }
+
+    /// Adds `items` after the values that `iri` already has in `result`.
+    private static func append(
+        _ items: [JSON], to iri: String, in result: inout [String: JSON],
+        key: String, options: Options
+    ) throws(JSONLD.Error) {
+        if items.isEmpty { try options.dropped("key '\(key)', which has no values,") }
+        guard let index = result.index(forKey: iri) else {
+            result[iri] = .array(items)
+            return
+        }
+        guard result.keys[index].isIdentical(to: iri) else {
+            throw .other(code: "invalid property",
+                         message: "two properties of one object differ only in Unicode normalization: \(iri)")
+        }
+        result[iri] = .array(arrayed(result.values[index]) + items)
+    }
+
+    /// As ``append(_:to:in:key:options:)``, under `@reverse`.
+    private static func appendReverse(
+        _ items: [JSON], to iri: String, in result: inout [String: JSON],
+        key: String, options: Options
+    ) throws(JSONLD.Error) {
+        try checkReverseValues(items)
+        var reverse: [String: JSON] = [:]
+        if case .object(let existing) = result["@reverse"] ?? .null { reverse = existing }
+        try append(items, to: iri, in: &reverse, key: key, options: options)
+        result["@reverse"] = .object(reverse)
+    }
+
+    /// §7.1 step 13.13.4: the values of a reverse property are the
+    /// subjects of its statements, so they must be node objects.
+    private static func checkReverseValues(_ items: [JSON]) throws(JSONLD.Error) {
+        for item in items {
+            guard case .object(let m) = item, m["@value"] == nil, m["@list"] == nil else {
+                throw .other(code: "invalid reverse property value",
+                             message: "a reverse property value must be a node object")
+            }
+        }
     }
 
     /// Value Expansion — [JSON-LD 1.1 API §7.4](https://www.w3.org/TR/json-ld11-api/#value-expansion).
@@ -1463,21 +1265,22 @@ extension JSONLD {
     static func expandValue(
         _ value: JSON,
         activeProperty: String?,
-        activeContext ctx: ActiveContext
-    ) async -> JSON {
-        let termDef = activeProperty.flatMap { ctx.termDefinitions[$0] }
+        activeContext ctx: ActiveContext,
+        options: Options
+    ) async throws(JSONLD.Error) -> JSON {
+        let termDef = activeProperty.flatMap { ctx.termDefinitions.exact($0) }
         let typeMapping = termDef?.typeMapping
 
         // @id-typed string → expand as IRI and emit {"@id": ...}
         if typeMapping == "@id", case .string(let s) = value {
             var ctxMutable = ctx
             var defs: [String: Bool] = [:]
-            if let expanded = try? await expandIRI(
+            if let expanded = try await expandIRI(
                 value: s,
                 activeContext: &ctxMutable,
                 documentRelative: true,
                 defined: &defs,
-                options: Options()
+                options: options
             ) {
                 return .object(["@id": .string(expanded)])
             }
@@ -1486,13 +1289,13 @@ extension JSONLD {
         if typeMapping == "@vocab", case .string(let s) = value {
             var ctxMutable = ctx
             var defs: [String: Bool] = [:]
-            if let expanded = try? await expandIRI(
+            if let expanded = try await expandIRI(
                 value: s,
                 activeContext: &ctxMutable,
                 documentRelative: true,
                 vocab: true,
                 defined: &defs,
-                options: Options()
+                options: options
             ) {
                 return .object(["@id": .string(expanded)])
             }

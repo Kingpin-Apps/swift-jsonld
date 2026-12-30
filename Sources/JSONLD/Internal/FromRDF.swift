@@ -211,12 +211,7 @@ private struct FromRDFBuilder {
             // with `@type: @json`. Per §11 if the lexical form isn't
             // valid JSON, the spec error is `invalid JSON literal`.
             obj["@type"] = .string("@json")
-            if let data = lit.value.data(using: .utf8),
-               let any = try? JSONSerialization.jsonObject(
-                with: data, options: [.fragmentsAllowed]
-               ),
-               let json = try? JSONFixtureBridge.toJSON(any)
-            {
+            if let json = try? JSONLD.JSON(parsing: Data(lit.value.utf8)) {
                 obj["@value"] = json
             } else if deferredError == nil {
                 deferredError = .other(code: "invalid JSON literal",
@@ -593,33 +588,5 @@ private struct FromRDFBuilder {
         case .blankNode(let s): return s
         case .literal: return "_:literal-subject"
         }
-    }
-}
-
-/// Adapter — keeps `JSONFixture.toJSON` (defined in the test target)
-/// from leaking into the library. We re-implement the same conversion
-/// here so the library can build without the test target.
-private enum JSONFixtureBridge {
-    static func toJSON(_ any: Any) throws -> JSONLD.JSON {
-        if any is NSNull { return .null }
-        if let n = any as? NSNumber {
-            if String(cString: n.objCType) == "c" { return .bool(n.boolValue) }
-            let d = n.doubleValue
-            if d.truncatingRemainder(dividingBy: 1) == 0,
-               d >= Double(Int64.min), d <= Double(Int64.max)
-            {
-                return .int(Int64(d))
-            }
-            return .double(d)
-        }
-        if let s = any as? String { return .string(s) }
-        if let arr = any as? [Any] { return .array(try arr.map(toJSON)) }
-        if let dict = any as? [String: Any] {
-            var out: [String: JSONLD.JSON] = [:]
-            for (k, v) in dict { out[k] = try toJSON(v) }
-            return .object(out)
-        }
-        struct UnsupportedType: Error { let valueType: String }
-        throw UnsupportedType(valueType: String(describing: type(of: any)))
     }
 }

@@ -15,7 +15,8 @@ extension JSONLD {
             for quad in dataset.allQuads {
                 lines.append(serialize(quad: quad))
             }
-            lines.sort()
+            // By code point; `<` on strings ignores Unicode normalization.
+            lines.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
             return lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
         }
 
@@ -34,7 +35,7 @@ extension JSONLD {
         public static func serialize(term: Term) -> String {
             switch term {
             case .iri(let iri):
-                return "<\(iri)>"
+                return "<\(escape(iri: iri))>"
             case .blankNode(let id):
                 return id.hasPrefix("_:") ? id : "_:\(id)"
             case .literal(let lit):
@@ -42,7 +43,7 @@ extension JSONLD {
                 if let lang = lit.language {
                     s += "@\(lang)"
                 } else if lit.datatype != Literal.xsdString {
-                    s += "^^<\(lit.datatype)>"
+                    s += "^^<\(escape(iri: lit.datatype))>"
                 }
                 return s
             }
@@ -108,20 +109,38 @@ extension JSONLD {
             return ds
         }
 
+        /// Escapes a literal value. Works on scalars, because a `\r\n`
+        /// pair or a quote with a combining mark is a single `Character`.
         private static func escape(_ s: String) -> String {
-            var out = ""
-            out.reserveCapacity(s.count)
-            for ch in s {
-                switch ch {
-                case "\\": out += "\\\\"
-                case "\"": out += "\\\""
-                case "\n": out += "\\n"
-                case "\r": out += "\\r"
-                case "\t": out += "\\t"
-                default: out.append(ch)
+            var out = String.UnicodeScalarView()
+            for scalar in s.unicodeScalars {
+                switch scalar {
+                case "\\": out.append(contentsOf: "\\\\".unicodeScalars)
+                case "\"": out.append(contentsOf: "\\\"".unicodeScalars)
+                case "\n": out.append(contentsOf: "\\n".unicodeScalars)
+                case "\r": out.append(contentsOf: "\\r".unicodeScalars)
+                case "\t": out.append(contentsOf: "\\t".unicodeScalars)
+                case "\u{08}": out.append(contentsOf: "\\b".unicodeScalars)
+                case "\u{0C}": out.append(contentsOf: "\\f".unicodeScalars)
+                case _ where scalar.value < 0x20 || scalar.value == 0x7F:
+                    out.append(contentsOf: String(format: "\\u%04X", scalar.value).unicodeScalars)
+                default: out.append(scalar)
                 }
             }
-            return out
+            return String(out)
+        }
+
+        /// Escapes the characters that would end or break an `<iri>`.
+        private static func escape(iri: String) -> String {
+            var out = String.UnicodeScalarView()
+            for scalar in iri.unicodeScalars {
+                switch scalar {
+                case "<", ">", "\"", "{", "}", "|", "^", "`", "\\", "\u{00}"..."\u{20}":
+                    out.append(contentsOf: String(format: "\\u%04X", scalar.value).unicodeScalars)
+                default: out.append(scalar)
+                }
+            }
+            return String(out)
         }
     }
 }

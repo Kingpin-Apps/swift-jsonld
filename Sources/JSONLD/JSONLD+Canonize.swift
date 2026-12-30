@@ -13,6 +13,10 @@ extension JSONLD {
     /// canonicalization is the prerequisite step for hashing or signing
     /// linked-data documents.
     ///
+    /// JSON-LD leaves out content that it cannot map to RDF. Set
+    /// ``JSONLD/Options/safeMode`` before hashing or signing a document from
+    /// someone else, so that such content throws instead of going unnoticed.
+    ///
     /// - Parameters:
     ///   - input: The JSON-LD input document.
     ///   - options: Algorithm options.
@@ -60,7 +64,10 @@ extension JSONLD {
                 value: lit.value,
                 datatype: lit.datatype,
                 language: lit.language,
-                direction: lit.direction
+                // N-Quads has no base direction. Passing it on would
+                // print two literals that differ only in direction as a
+                // repeated line.
+                direction: nil
             ))
         }
     }

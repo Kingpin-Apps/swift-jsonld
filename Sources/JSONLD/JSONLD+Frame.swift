@@ -24,7 +24,7 @@ extension JSONLD {
         frame: JSON,
         options: Options = Options()
     ) async throws(JSONLD.Error) -> JSON {
-        var opts = options
+        var opts = try options.starting(with: input, frame)
 
         // Spec defaults that vary by processing mode.
         if opts.omitGraph == nil {
@@ -40,6 +40,10 @@ extension JSONLD {
         // Expand input (regular JSON-LD expansion).
         let expandedInput = try await expand(input, options: opts)
 
+        // A frame selects by shape, so its nulls, empty arrays and unused
+        // keys are meaningful there; safe mode is about the input only.
+        opts.safeMode = false
+
         // Expand frame using the frame-specific expander. The public
         // expand turns frame keyword values into value objects
         // (`@explicit: true` → `[{"@value": true}]`) and drops things it
@@ -53,8 +57,8 @@ extension JSONLD {
         let expandedFrame = try await Framing.expandFrame(frame, activeContext: baseCtx, options: opts)
 
         // Build the node map.
-        var generator = NodeMapGenerator()
-        try generator.process(expandedInput)
+        var generator = NodeMapGenerator(options: opts)
+        try await generator.process(expandedInput)
 
         // Choose target graph(s).
         let frameUsesGraph = Framing.frameMentionsGraph(expandedFrame)
@@ -66,7 +70,7 @@ extension JSONLD {
         let startingGraph = useMerged ? "@merged" : "@default"
 
         // Frame the subjects.
-        let framed = try Framing.frameMergedOrDefault(
+        let framed = try await Framing.frameMergedOrDefault(
             graphMap: graphMap,
             startingGraph: startingGraph,
             frame: expandedFrame,
@@ -83,20 +87,15 @@ extension JSONLD {
             options: opts
         )
         let inverse = InverseContext(compactCtx)
-        let compactedInner: JSON
-        do {
-            compactedInner = try await compact(
-                activeContext: compactCtx,
-                activeProperty: nil,
-                element: framed,
-                compactArrays: opts.compactArrays,
-                ordered: opts.ordered,
-                inverse: inverse,
-                options: opts
-            )
-        } catch {
-            compactedInner = framed
-        }
+        let compactedInner = try await compact(
+            activeContext: compactCtx,
+            activeProperty: nil,
+            element: framed,
+            compactArrays: opts.compactArrays,
+            ordered: opts.ordered,
+            inverse: inverse,
+            options: opts
+        )
         // Wrap with the frame's @context, mirroring public compact's
         // tail logic (but without re-expanding).
         let contextIsEmpty: Bool = {

@@ -13,7 +13,23 @@ extension JSONLD {
         public var termDefinitions: [String: TermDefinition] = [:]
 
         /// Base IRI used to resolve relative IRIs in document content.
-        public var baseIRI: URL?
+        public var baseIRI: URL? {
+            didSet { exactBaseIRI = nil }
+        }
+
+        /// The base IRI as the document wrote it. `URL` percent-encodes
+        /// what it parses, so ``baseIRI`` alone could not tell two
+        /// different bases apart.
+        private var exactBaseIRI: String?
+
+        /// The base IRI for resolving relative IRIs, as text.
+        var baseIRIString: String? { exactBaseIRI ?? baseIRI?.absoluteString }
+
+        /// Sets ``baseIRI`` and keeps the text of `iri` unchanged.
+        mutating func setBase(_ url: URL, text iri: String) {
+            baseIRI = url
+            exactBaseIRI = iri
+        }
 
         /// Original base IRI — set once at the start of processing and
         /// preserved across context resets (`@context: null`).

@@ -25,19 +25,44 @@ extension JSONLD {
         /// `loadingRemoteContextFailed`.
         public var documentLoader: (any JSONLDDocumentLoader)?
 
-        /// Cap on remote context dereferences during a single
-        /// algorithm invocation. Exceeded depth throws
-        /// `maxRemoteContextsExceeded`.
+        /// Cap on remote contexts, `@import` included. Applies twice: to
+        /// the number of different documents that one call loads, and to
+        /// the number of references followed while processing any one
+        /// `@context`. Throws `maxRemoteContextsExceeded` beyond it.
         public var maxRemoteContextsLoaded: Int = 50
 
-        /// If true, expansion throws when it would silently drop an
-        /// object key whose term does not expand to a keyword or an
-        /// absolute IRI (an unmapped term, or a term mapped to `null`),
-        /// and RDF conversion throws when it would drop a quad with an
-        /// ill-formed IRI, language tag or datatype. Use it before
-        /// hashing or signing a document, so that every key a reader
-        /// sees is covered by the canonical form.
+        /// If true, expansion and RDF conversion throw wherever they would
+        /// leave a piece of the document out of the result. Use it before
+        /// hashing or signing a document, so that everything a reader sees
+        /// is covered by the canonical form.
+        ///
+        /// Among the content that is rejected: keys that do not expand to
+        /// an absolute IRI, keywords with no effect where they stand
+        /// (`@index`, `@direction`, `@language` on a node, …), values that belong
+        /// to no property, a null `@value` or `@id`, ill-formed or relative
+        /// IRIs and numbers that RDF would round.
+        ///
+        /// Some things are accepted but not covered, because JSON-LD gives
+        /// them no meaning. Documents that differ only in these are
+        /// equivalent, and have the same canonical form:
+        ///
+        /// - the order of an array that is not a list, and values repeated
+        ///   in it;
+        /// - a property that is null, or an array that is empty or holds
+        ///   only nulls. The key still has to map to an IRI. In a list,
+        ///   an empty array is covered and a null is rejected;
+        /// - how a blank node label (`_:x`) is spelled. Which places share a
+        ///   label is covered;
+        /// - the choice between equivalent spellings, such as a term or its
+        ///   IRI, or `"x"` and `{"@value": "x"}`;
+        /// - definitions in an `@context` that the document does not use.
         public var safeMode: Bool = false
+
+        /// If true, safe mode accepts a relative value of a literal `@type`
+        /// key: one that the context does not map to an absolute IRI. Such a
+        /// type is **not** part of the canonical form, so the caller has to
+        /// check it. Off by default. Has no effect without ``safeMode``.
+        public var allowRelativeTypes: Bool = false
 
         /// Work factor passed to RDFC-1.0 canonicalization in
         /// ``JSONLD/canonize(_:options:)``. `Int.max` (the default) is
@@ -46,12 +71,12 @@ extension JSONLD {
         /// graphs then fail fast with a `canonicalize-failed` error.
         public var canonicalizationWorkFactor: Int = .max
 
-        /// Maximum nesting depth of arrays and objects accepted by
-        /// ``JSONLD/toRDF(_:options:)`` and ``JSONLD/canonize(_:options:)``.
-        /// `nil` (the default) applies no limit. RDF conversion recurses
-        /// once per nesting level, so untrusted input should set a bound
-        /// that fits the calling thread's stack.
-        public var maxNestingDepth: Int? = nil
+        /// Maximum nesting depth of arrays and objects in every input: the
+        /// document, a context or frame, and each remote context. The
+        /// algorithms recurse once per level, so deeper input could
+        /// overflow the stack. `nil` applies no limit; use it only for
+        /// trusted input.
+        public var maxNestingDepth: Int? = 64
 
         /// If true, produce arrays for keys whose container mapping is
         /// `@set`. Compaction option, threaded through expand options
@@ -120,6 +145,9 @@ extension JSONLD {
         /// applies: `true` for processing mode 1.1, `false` for 1.0.
         /// Set explicitly to override.
         public var pruneBlankNodeIdentifiers: Bool? = nil
+
+        /// Bookkeeping of the call in progress.
+        var callState: CallState?
 
         /// Build a default `Options` value. Override fields directly to
         /// customise.

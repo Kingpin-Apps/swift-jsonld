@@ -9,16 +9,19 @@ extension JSONLD {
     /// are replaced with `{"@id": "..."}` pointers. Named graphs are
     /// kept separately keyed by the graph's @id.
     ///
-    /// **Status — Phase 3 in progress.** Supports default + named
-    /// graph separation, node hoisting through @list / nested values,
-    /// @type IRI registration as nodes when appropriate, and a
-    /// monotonically-incrementing blank-node identifier issuer.
+    /// `process` is `async` so that its frames live on the heap: a nested
+    /// document would soon fill the small stack of a task.
+    ///
+    /// With `options.safeMode`, content that no node of the map holds throws.
     struct NodeMapGenerator {
         // graph-name -> subject-id -> node
         // "@default" is the default graph.
         var graphs: [String: [String: [String: JSON]]] = ["@default": [:]]
+        private let options: Options
         private var blankNodeCounter = 0
         private var blankNodeMap: [String: String] = [:]
+
+        init(options: Options) { self.options = options }
 
         var nodes: [String: [String: JSON]] {
             return graphs["@default"] ?? [:]
@@ -36,8 +39,8 @@ extension JSONLD {
             return id
         }
 
-        mutating func process(_ element: JSON) throws(JSONLD.Error) {
-            try process(element, graph: "@default", activeSubject: nil, activeProperty: nil, list: nil)
+        mutating func process(_ element: JSON) async throws(JSONLD.Error) {
+            try await process(element, graph: "@default", activeSubject: nil, activeProperty: nil, list: nil)
         }
 
         // The list parameter, when non-nil, points to a mutable list
@@ -49,16 +52,16 @@ extension JSONLD {
             activeSubject: String?,
             activeProperty: String?,
             list: ListAccumulator?
-        ) throws(JSONLD.Error) {
+        ) async throws(JSONLD.Error) {
             switch element {
             case .array(let arr):
                 for item in arr {
-                    try process(item, graph: graph, activeSubject: activeSubject, activeProperty: activeProperty, list: list)
+                    try await process(item, graph: graph, activeSubject: activeSubject, activeProperty: activeProperty, list: list)
                 }
             case .object(let map):
-                try processObject(map, graph: graph, activeSubject: activeSubject, activeProperty: activeProperty, list: list)
+                try await processObject(map, graph: graph, activeSubject: activeSubject, activeProperty: activeProperty, list: list)
             default:
-                break
+                try options.dropped("a value that belongs to no property")
             }
         }
 
@@ -74,14 +77,17 @@ extension JSONLD {
             activeSubject: String?,
             activeProperty: String?,
             list: ListAccumulator?
-        ) throws(JSONLD.Error) {
+        ) async throws(JSONLD.Error) {
             // Value object — emit as-is into the active property of the
             // active subject (or the active list).
             if map["@value"] != nil {
                 let valueRef = JSON.object(map)
                 if let list { list.items.append(valueRef); return }
-                guard let parent = activeSubject, let prop = activeProperty else { return }
-                appendValueOnNode(valueRef, parent: parent, key: prop, graph: graph)
+                guard let parent = activeSubject, let prop = activeProperty else {
+                    try options.dropped("a value that belongs to no property")
+                    return
+                }
+                try appendValueOnNode(valueRef, parent: parent, key: prop, graph: graph)
                 return
             }
 
@@ -89,13 +95,16 @@ extension JSONLD {
             // INNER items get hoisted as nodes while the @list keeps
             // their references inline.
             if let listValue = map["@list"] {
+                if map.count > 1 { try options.dropped("@index of a list") }
                 let listAcc = ListAccumulator()
-                try process(listValue, graph: graph, activeSubject: activeSubject, activeProperty: activeProperty, list: listAcc)
+                try await process(listValue, graph: graph, activeSubject: activeSubject, activeProperty: activeProperty, list: listAcc)
                 let listObj = JSON.object(["@list": .array(listAcc.items)])
                 if let outerList = list {
                     outerList.items.append(listObj)
                 } else if let parent = activeSubject, let prop = activeProperty {
-                    appendValueOnNode(listObj, parent: parent, key: prop, graph: graph)
+                    try appendValueOnNode(listObj, parent: parent, key: prop, graph: graph)
+                } else {
+                    try options.dropped("a list that belongs to no property")
                 }
                 return
             }
@@ -115,7 +124,9 @@ extension JSONLD {
 
             // Initialize the node in this graph.
             if graphs[graph] == nil { graphs[graph] = [:] }
-            if graphs[graph]?[nodeId] == nil {
+            if let index = graphs[graph]?.index(forKey: nodeId) {
+                try Self.requireIdentical(graphs[graph]![index].key, nodeId)
+            } else {
                 graphs[graph]?[nodeId] = ["@id": .string(nodeId)]
             }
 
@@ -124,7 +135,7 @@ extension JSONLD {
             if let list {
                 list.items.append(nodeRef)
             } else if let parent = activeSubject, let prop = activeProperty {
-                appendValueOnNode(nodeRef, parent: parent, key: prop, graph: graph)
+                try appendValueOnNode(nodeRef, parent: parent, key: prop, graph: graph)
             }
 
             // Process `@included` first when present. Included items
@@ -133,18 +144,19 @@ extension JSONLD {
             // the included node's values should accumulate FIRST so the
             // round-trip matches jsonld.js's ordering (tin06).
             if let includedValue = map["@included"] {
-                try process(includedValue, graph: graph, activeSubject: nil, activeProperty: nil, list: nil)
+                try await process(includedValue, graph: graph, activeSubject: nil, activeProperty: nil, list: nil)
             }
 
             // Walk this object's keys.
-            for (key, value) in map {
+            for key in map.keys.sorted() {
+                let value = map[key]!
                 if key == "@id" { continue }
                 if key == "@included" { continue }
                 if key == "@type" {
                     // Hoist type IRIs into the node, normalizing blank-
                     // node labels in the values.
                     let typeJSON = remapBlankNodes(in: value)
-                    appendValueOnNode(typeJSON, parent: nodeId, key: "@type", graph: graph)
+                    try appendValueOnNode(typeJSON, parent: nodeId, key: "@type", graph: graph)
                     continue
                 }
                 if key == "@index" || key == "@reverse" {
@@ -153,12 +165,16 @@ extension JSONLD {
                     // property's values become FORWARD edges from the
                     // inner values to this node.
                     if key == "@reverse", case .object(let revMap) = value {
-                        for (rk, rv) in revMap {
+                        for rk in revMap.keys.sorted() {
+                            let rv = revMap[rk]!
                             let items: [JSON]
                             if case .array(let arr) = rv { items = arr }
                             else { items = [rv] }
                             for item in items {
-                                guard case .object(let innerMap) = item else { continue }
+                                guard case .object(let innerMap) = item else {
+                                    try options.dropped("a value that is not a node for the reverse property \(rk)")
+                                    continue
+                                }
                                 // Resolve / assign the inner node's id first.
                                 let innerId: String
                                 if case .string(let s) = innerMap["@id"] ?? .null {
@@ -179,9 +195,9 @@ extension JSONLD {
                                 if innerId.hasPrefix("_:") {
                                     blankNodeMap[innerId] = innerId
                                 }
-                                try process(.object(inner), graph: graph, activeSubject: nil, activeProperty: nil, list: nil)
+                                try await process(.object(inner), graph: graph, activeSubject: nil, activeProperty: nil, list: nil)
                                 // Add the reverse edge: inner →[rk] → this node.
-                                appendValueOnNode(.object(["@id": .string(nodeId)]), parent: innerId, key: rk, graph: graph)
+                                try appendValueOnNode(.object(["@id": .string(nodeId)]), parent: innerId, key: rk, graph: graph)
                             }
                         }
                         continue
@@ -193,7 +209,7 @@ extension JSONLD {
                         // @index: a}` + `{@id: x, @index: b}` siblings
                         // are inconsistent (Flatten te001).
                         if let existing = graphs[graph]?[nodeId]?["@index"],
-                           existing != value
+                           !existing.isIdentical(to: value)
                         {
                             throw .other(code: "conflicting indexes",
                                          message: "node \(nodeId) has conflicting @index values")
@@ -205,12 +221,15 @@ extension JSONLD {
                 if key == "@graph" {
                     // Named graph: process the inner @graph contents
                     // in a separate graph named by this node's id.
-                    try process(value, graph: nodeId, activeSubject: nil, activeProperty: nil, list: nil)
+                    try await process(value, graph: nodeId, activeSubject: nil, activeProperty: nil, list: nil)
                     continue
                 }
                 // @included handled in the pre-pass above.
                 if key.hasPrefix("@"), Keyword(rawValue: key) != nil {
                     // Other keywords pass through verbatim.
+                    if let existing = graphs[graph]?[nodeId]?[key], !existing.isIdentical(to: value) {
+                        try options.dropped("one of two \(key) values on node \(nodeId)")
+                    }
                     graphs[graph]?[nodeId]?[key] = value
                     continue
                 }
@@ -227,15 +246,15 @@ extension JSONLD {
                         graphs[graph]?[nodeId] = node
                     }
                     for item in items {
-                        try process(item, graph: graph, activeSubject: nodeId, activeProperty: key, list: nil)
+                        try await process(item, graph: graph, activeSubject: nodeId, activeProperty: key, list: nil)
                     }
                 } else {
-                    try process(value, graph: graph, activeSubject: nodeId, activeProperty: key, list: nil)
+                    try await process(value, graph: graph, activeSubject: nodeId, activeProperty: key, list: nil)
                 }
             }
         }
 
-        private mutating func appendValueOnNode(_ value: JSON, parent: String, key: String, graph: String) {
+        private mutating func appendValueOnNode(_ value: JSON, parent: String, key: String, graph: String) throws(JSONLD.Error) {
             if graphs[graph] == nil { graphs[graph] = [:] }
             var node = graphs[graph]?[parent] ?? ["@id": .string(parent)]
             // For @type, accumulate as an array of strings. Dedupe —
@@ -247,12 +266,10 @@ extension JSONLD {
                 if case .array(let existing) = node["@type"] ?? .null {
                     arr = existing
                 }
-                if case .array(let new) = value {
-                    for v in new where !arr.contains(v) {
-                        arr.append(v)
-                    }
-                } else if !arr.contains(value) {
-                    arr.append(value)
+                let new: [JSON]
+                if case .array(let types) = value { new = types } else { new = [value] }
+                for type in new where !arr.contains(where: { $0.isIdentical(to: type) }) {
+                    arr.append(type)
                 }
                 node["@type"] = .array(arr)
                 graphs[graph]?[parent] = node
@@ -269,8 +286,9 @@ extension JSONLD {
                 if case .object(let m) = value, m["@list"] != nil { return true }
                 return false
             }()
+            if let index = node.index(forKey: key) { try Self.requireIdentical(node[index].key, key) }
             if case .array(let existing) = node[key] ?? .null {
-                if !isListObject, existing.contains(value) {
+                if !isListObject, existing.contains(where: { $0.isIdentical(to: value) }) {
                     // skip duplicate entry
                 } else {
                     node[key] = .array(existing + [value])
@@ -279,6 +297,15 @@ extension JSONLD {
                 node[key] = .array([value])
             }
             graphs[graph]?[parent] = node
+        }
+
+        /// Swift dictionaries take two IRIs that differ only in Unicode
+        /// normalization for the same key, which would merge two nodes.
+        private static func requireIdentical(_ existing: String, _ key: String) throws(JSONLD.Error) {
+            guard existing.isIdentical(to: key) else {
+                throw .other(code: "invalid term",
+                             message: "two IRIs differ only in Unicode normalization: \(key)")
+            }
         }
 
         // Normalize blank-node labels nested inside a value (e.g. @type

@@ -93,10 +93,20 @@ struct ToRDFConformanceTests {
         // sequential `_:b0`, `_:b1`, …
         let actualCanon = canonicalize(actualNQuads)
         let expectedCanon = canonicalize(expectedNQuads)
+        // By bytes: equal strings may differ in Unicode normalization.
         #expect(
-            actualCanon == expectedCanon,
+            actualCanon.map { Array($0.utf8) } == expectedCanon.map { Array($0.utf8) },
             "\(entry.id) \(entry.name)"
         )
+
+        // Without blank nodes the expected file is canonical already,
+        // apart from the order and repetition of its lines. Compare it as
+        // it is, so that a fault in the parser cannot hide one in the output.
+        let expectedLines = Set(expectedNQuads.unicodeScalars.split(separator: "\n").map { Array(String($0).utf8) })
+        if !expectedNQuads.contains("_:") {
+            let actualLines = Set(actualNQuads.unicodeScalars.split(separator: "\n").map { Array(String($0).utf8) })
+            #expect(actualLines == expectedLines, "\(entry.id) \(entry.name), byte for byte")
+        }
     }
 
     /// Negative tests — `JSONLD.toRDF` must throw an error whose

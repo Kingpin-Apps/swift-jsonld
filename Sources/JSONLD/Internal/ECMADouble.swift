@@ -3,10 +3,8 @@ import Foundation
 /// ECMA-262 §7.1.12.1 ToString for `Number`, used by the W3C JSON
 /// Canonicalization Scheme ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)).
 ///
-/// Swift's `String(Double)` doesn't always emit the shortest decimal
-/// that round-trips. For example `1e-27` becomes
-/// `1.0000000000000002e-27`. This file emits the shortest-round-trip
-/// form via an iterative precision search, then formats per the spec's
+/// Emits the shortest decimal that parses back to the same `Double`, found
+/// by trying one more digit at a time, then formats it by the spec's
 /// integer / decimal-point / scientific rules.
 enum ECMADouble {
 
@@ -25,31 +23,13 @@ enum ECMADouble {
     /// the shortest-round-trip search, then apply the spec's
     /// presentation rules.
     private static func format(positive abs: Double) -> String {
-        // Find shortest precision (1-17) where `%.<p>e` round-trips to
-        // the same Double bits. Use both Swift's `Double(_:)` parse
-        // and a more lenient ULP-distance check to bridge the
-        // JSONSerialization-vs-`Double(_:)` divergence (some Doubles
-        // produced by JSONSerialization parse to a 1-ULP neighbor
-        // when fed back through `Double(_:)`).
-        var precision = 1
+        // The shortest precision whose text parses back to `abs`. 17
+        // significant digits always do.
         var raw = ""
-        while precision <= 17 {
-            raw = String(format: "%.\(precision - 1)e", abs)
-            if let parsed = Double(raw) {
-                if parsed == abs { break }
-                // Accept within 1 ULP (Swift parsing of "1e-27" gives a
-                // neighboring bit pattern of what JSONSerialization
-                // produces; both round-trip through JavaScript's ECMA
-                // parsing identically, which is what JCS / RFC 8785 cares
-                // about).
-                let diff = parsed.bitPattern > abs.bitPattern
-                    ? parsed.bitPattern - abs.bitPattern
-                    : abs.bitPattern - parsed.bitPattern
-                if diff <= 1 { break }
-            }
-            precision += 1
+        for digits in 0...16 {
+            raw = String(format: "%.\(digits)e", abs)
+            if Double(raw) == abs { break }
         }
-        if precision > 17 { raw = String(format: "%.16e", abs) }
 
         // Parse `raw` of the form `d.dddde±NN` → mantissa digits + n
         // where n is the spec's "exponent" with the decimal placed

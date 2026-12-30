@@ -13,7 +13,8 @@ extension JSONLD {
     ///   mapping (i.e. for property positions, not value positions).
     /// - `localContext`/`defined`: passed in when called during context
     ///   processing so we can recursively create term definitions for
-    ///   forward-referenced terms.
+    ///   forward-referenced terms. `protectedDefault` and
+    ///   `overrideProtected` then apply to those terms too.
     ///
     /// Returns `nil` only when `value` is `nil` or a string that
     /// matches a keyword form but isn't an actual keyword (the spec
@@ -25,6 +26,8 @@ extension JSONLD {
         vocab: Bool = false,
         localContext: [String: JSON]? = nil,
         defined: inout [String: Bool],
+        protectedDefault: Bool = false,
+        overrideProtected: Bool = false,
         options: Options
     ) async throws(JSONLD.Error) -> String? {
         // §5.3 step 1: null → null
@@ -45,12 +48,14 @@ extension JSONLD {
         // (defined[value] == nil), recursively create it. We skip the
         // recursion when defined[value] == false (in progress) to
         // avoid cyclic-IRI-mapping errors on self-referential @ids.
-        if let localContext, localContext[value] != nil, defined[value] == nil {
+        if let localContext, localContext.exact(value) != nil, defined[value] == nil {
             try await createTermDefinition(
                 term: value,
                 activeContext: &activeContext,
                 localContext: localContext,
                 defined: &defined,
+                protectedDefault: protectedDefault,
+                overrideProtected: overrideProtected,
                 options: options
             )
         }
@@ -58,7 +63,7 @@ extension JSONLD {
         // §5.3 step 5: term defined → use its iri-mapping. A term
         // with `nullMapping = true` (set when @id was explicitly
         // null) takes precedence — return nil so the caller drops it.
-        if let termDef = activeContext.termDefinitions[value] {
+        if let termDef = activeContext.termDefinitions.exact(value) {
             if termDef.nullMapping { return nil }
             if let mapping = termDef.iriMapping {
                 if Keyword(rawValue: mapping) != nil {
@@ -83,13 +88,15 @@ extension JSONLD {
 
             // Forward reference: prefix is in the local context but
             // hasn't been *started* yet (defined[prefix] == nil).
-            if let localContext, localContext[prefix] != nil {
+            if let localContext, localContext.exact(prefix) != nil {
                 if defined[prefix] == nil {
                     try await createTermDefinition(
                         term: prefix,
                         activeContext: &activeContext,
                         localContext: localContext,
                         defined: &defined,
+                        protectedDefault: protectedDefault,
+                        overrideProtected: overrideProtected,
                         options: options
                     )
                 } else if defined[prefix] == false {
@@ -101,7 +108,7 @@ extension JSONLD {
             }
 
             // Compact IRI: prefix is a defined term with prefix flag set.
-            if let prefixDef = activeContext.termDefinitions[prefix],
+            if let prefixDef = activeContext.termDefinitions.exact(prefix),
                prefixDef.prefixFlag,
                let prefixIRI = prefixDef.iriMapping
             {
@@ -120,7 +127,7 @@ extension JSONLD {
         }
 
         // §5.3 step 8: document-relative
-        if documentRelative, let base = activeContext.baseIRI {
+        if documentRelative, let base = activeContext.baseIRIString {
             return resolveAgainstBase(value, base: base)
         }
 
@@ -137,166 +144,82 @@ extension JSONLD {
         guard let colonIdx = s.firstIndex(of: ":") else { return false }
         let scheme = s[..<colonIdx]
         guard !scheme.isEmpty else { return false }
-        guard let first = scheme.first, first.isLetter else { return false }
+        guard let first = scheme.first, first.isASCII, first.isLetter else { return false }
         return scheme.allSatisfy { ch in
-            ch.isLetter || ch.isNumber || ch == "+" || ch == "-" || ch == "."
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "+" || ch == "-" || ch == ".")
         }
     }
 
-    /// Resolve `ref` against `base` per RFC 3986 §5.3 — including the
-    /// `remove_dot_segments` step (§5.2.4) that Foundation's `URL`
-    /// skips.
-    static func resolveAgainstBase(_ ref: String, base: URL) -> String {
-        // An absolute IRI passes through unchanged. The JSON-LD
-        // IRI-resolution tests expect dot segments in absolute IRIs
-        // to be preserved (e.g. `http://a/bb/ccc/./d;p?q` stored as
-        // `@base`), so we MUST NOT normalize them away here.
-        if isAbsoluteIRI(ref), ref.contains("://") {
-            return ref
-        }
-        // RFC 3986 §5.3: an empty reference identifies the base
-        // resource (minus its fragment). Foundation's `URL(string:)`
-        // returns an empty absoluteString for an empty `ref` against
-        // some bases, so we short-circuit to the base IRI string.
-        if ref.isEmpty {
-            var s = base.absoluteString
-            if let hashIdx = s.firstIndex(of: "#") {
-                s = String(s[..<hashIdx])
-            }
-            return s
-        }
-        // Bare-query / bare-fragment references replace only the
-        // base's query / fragment slot. Build manually so we keep
-        // any dot segments the base path carries — Foundation's
-        // resolver normalizes them away, which the W3C IRI-resolution
-        // tests (`t0122`–`t0125` s091/s093/s099/s133/…) explicitly
-        // reject for JSON-LD.
-        if ref.hasPrefix("?") || ref.hasPrefix("#") {
-            var basePath = base.absoluteString
-            if let hashIdx = basePath.firstIndex(of: "#") {
-                basePath = String(basePath[..<hashIdx])
-            }
-            if ref.hasPrefix("?") {
-                if let qIdx = basePath.firstIndex(of: "?") {
-                    basePath = String(basePath[..<qIdx])
-                }
-                return basePath + ref
-            }
-            // ref starts with "#"
-            return basePath + ref
-        }
-        // Opaque-scheme bases (`tag:example`, `ex:`, `urn:foo` — no `//`
-        // authority after the scheme) need manual RFC 3986 §5.3
-        // resolution. Foundation's `URL(string:relativeTo:)` synthesizes
-        // a spurious empty authority on some platforms/Xcode versions —
-        // base `tag:example` + ref `a` produces `tag:///a` instead of
-        // `tag:a` (t0130/t0131/t0132/tli11). Detect the opaque shape and
-        // do the merge ourselves.
-        let baseStr = base.absoluteString
-        if let colon = baseStr.firstIndex(of: ":"),
-           !baseStr[baseStr.index(after: colon)...].hasPrefix("//")
-        {
-            return resolveOpaqueBase(ref, base: baseStr, colon: colon)
-        }
-        guard let resolved = URL(string: ref, relativeTo: base) else { return ref }
-        var s = resolved.absoluteString
-
-        // Foundation preserves `./` and `../` in the path. The W3C
-        // tests pin the JSON-LD-specific behavior: dot segments from
-        // the base are preserved when the relative reference doesn't
-        // supply a new path. Only normalize when the ref does
-        // introduce path content of its own.
-        let refHasPathContent = true
-        if refHasPathContent, let schemeEnd = s.range(of: "://") {
-            let afterScheme = s[schemeEnd.upperBound...]
-            // Split out authority (everything before the next "/" or
-            // end-of-string) and path.
-            if let pathStart = afterScheme.firstIndex(of: "/") {
-                let authority = afterScheme[..<pathStart]
-                var rest = String(afterScheme[pathStart...])
-                // Strip query/fragment before normalizing path.
-                var query = ""
-                var fragment = ""
-                if let qIdx = rest.firstIndex(of: "#") {
-                    fragment = String(rest[qIdx...])
-                    rest = String(rest[..<qIdx])
-                }
-                if let qIdx = rest.firstIndex(of: "?") {
-                    query = String(rest[qIdx...])
-                    rest = String(rest[..<qIdx])
-                }
-                let normalized = removeDotSegments(rest)
-                s = "\(s[..<schemeEnd.upperBound])\(authority)\(normalized)\(query)\(fragment)"
-            }
-        }
-        return s
-    }
-
-    /// RFC 3986 §5.2/§5.3 resolution for an opaque-scheme base — one
-    /// with no `//` authority component. Strict path-merge + dot-segment
-    /// removal, no Foundation involvement.
+    /// Resolve `ref` against `base` per RFC 3986 §5.2 and §5.3.
     ///
-    /// Examples:
-    /// - base `tag:example`, ref `a` → `tag:a`
-    /// - base `tag:example/foo`, ref `a` → `tag:example/a`
-    /// - base `tag:example/foo/`, ref `a` → `tag:example/foo/a`
-    /// - base `ex:`, ref `test` → `ex:test`
-    private static func resolveOpaqueBase(_ ref: String, base: String, colon: String.Index) -> String {
-        let scheme = String(base[..<colon])
-        var basePath = String(base[base.index(after: colon)...])
-        // Strip the base's fragment / query before merging.
-        if let hashIdx = basePath.firstIndex(of: "#") {
-            basePath = String(basePath[..<hashIdx])
-        }
-        var baseQuery: String? = nil
-        if let qIdx = basePath.firstIndex(of: "?") {
-            baseQuery = String(basePath[basePath.index(after: qIdx)...])
-            basePath = String(basePath[..<qIdx])
-        }
+    /// Both are handled as text, never as `URL`, because an IRI keeps the
+    /// characters it was written with: `URL` percent-encodes spaces and
+    /// non-ASCII letters, which would make different identifiers equal.
+    ///
+    /// Dot segments that `base` carries are kept when `ref` supplies no
+    /// path of its own, as the W3C IRI-resolution tests expect.
+    static func resolveAgainstBase(_ ref: String, base: String) -> String {
+        // An absolute IRI passes through unchanged, dot segments included
+        // (e.g. `http://a/bb/ccc/./d;p?q` stored as `@base`).
+        if isAbsoluteIRI(ref) { return ref }
 
-        // Split ref into path / query / fragment.
-        var refPath = ref
-        var refFragment: String? = nil
-        var refQuery: String? = nil
-        if let hashIdx = refPath.firstIndex(of: "#") {
-            refFragment = String(refPath[refPath.index(after: hashIdx)...])
-            refPath = String(refPath[..<hashIdx])
-        }
-        if let qIdx = refPath.firstIndex(of: "?") {
-            refQuery = String(refPath[refPath.index(after: qIdx)...])
-            refPath = String(refPath[..<qIdx])
-        }
-
-        let resultPath: String
-        let resultQuery: String?
-        if refPath.isEmpty {
-            // §5.2.2: empty path means "same resource, possibly with
-            // a different query/fragment".
-            resultPath = basePath
-            resultQuery = refQuery ?? baseQuery
-        } else if refPath.hasPrefix("/") {
-            // Path is already absolute under the scheme — just normalize.
-            resultPath = removeDotSegments(refPath)
-            resultQuery = refQuery
+        let b = IRIParts(base), r = IRIParts(ref, isReference: true)
+        var out = b.scheme.map { $0 + ":" } ?? ""
+        if let authority = r.authority {
+            out += "//" + authority + removeDotSegments(r.path)
         } else {
-            // Relative — merge against the base path by replacing its
-            // last segment.
-            let merged: String
-            if let lastSlash = basePath.lastIndex(of: "/") {
-                merged = String(basePath[...lastSlash]) + refPath
+            if let authority = b.authority { out += "//" + authority }
+            if r.path.isEmpty {
+                out += b.path
+                if r.query == nil, let query = b.query { out += "?" + query }
+            } else if r.path.unicodeScalars.first == "/" {
+                out += removeDotSegments(r.path)
+            } else if b.authority != nil, b.path.isEmpty {
+                out += removeDotSegments("/" + r.path)
             } else {
-                // Base path has no slash — relative ref replaces it
-                // entirely (RFC 3986 §5.2.3 with no authority).
-                merged = refPath
+                // Replace the last segment of the base path.
+                let scalars = b.path.unicodeScalars
+                let directory = scalars.lastIndex(of: "/").map { String(scalars[...$0]) } ?? ""
+                out += removeDotSegments(directory + r.path)
             }
-            resultPath = removeDotSegments(merged)
-            resultQuery = refQuery
         }
-
-        var out = "\(scheme):\(resultPath)"
-        if let q = resultQuery { out += "?\(q)" }
-        if let f = refFragment { out += "#\(f)" }
+        if let query = r.query { out += "?" + query }
+        if let fragment = r.fragment { out += "#" + fragment }
         return out
+    }
+
+    /// The five components of an IRI (RFC 3986 appendix B), split on
+    /// scalars so that a combining mark cannot hide a delimiter.
+    private struct IRIParts {
+        var scheme: String?
+        var authority: String?
+        var path: String
+        var query: String?
+        var fragment: String?
+
+        /// With `isReference`, text before a colon is part of the path.
+        init(_ iri: String, isReference: Bool = false) {
+            var rest = Substring(iri).unicodeScalars
+            if let hash = rest.firstIndex(of: "#") {
+                fragment = String(rest[rest.index(after: hash)...])
+                rest = rest[..<hash]
+            }
+            if let mark = rest.firstIndex(of: "?") {
+                query = String(rest[rest.index(after: mark)...])
+                rest = rest[..<mark]
+            }
+            if !isReference, let colon = rest.firstIndex(of: ":") {
+                scheme = String(rest[..<colon])
+                rest = rest[rest.index(after: colon)...]
+            }
+            if rest.starts(with: "//".unicodeScalars) {
+                rest = rest.dropFirst(2)
+                let end = rest.firstIndex(of: "/") ?? rest.endIndex
+                authority = String(rest[..<end])
+                rest = rest[end...]
+            }
+            path = String(rest)
+        }
     }
 
     /// Compute the relative form of `iri` against `base` — the inverse
@@ -375,47 +298,51 @@ extension JSONLD {
         return rval
     }
 
-    /// RFC 3986 §5.2.4 `remove_dot_segments` algorithm.
+    /// RFC 3986 §5.2.4 `remove_dot_segments` algorithm. Takes time
+    /// proportional to the length of `path`.
     static func removeDotSegments(_ path: String) -> String {
-        var input = path
-        var output = ""
-        while !input.isEmpty {
-            if input.hasPrefix("../") {
-                input.removeFirst(3)
-            } else if input.hasPrefix("./") {
-                input.removeFirst(2)
-            } else if input.hasPrefix("/./") {
-                input.removeFirst(2) // keep leading "/"
-            } else if input == "/." {
-                input = "/"
-            } else if input.hasPrefix("/../") {
-                input.removeFirst(3) // keep leading "/"
-                // Remove last segment from output.
-                if let lastSlash = output.lastIndex(of: "/") {
-                    output = String(output[..<lastSlash])
-                } else {
-                    output = ""
-                }
-            } else if input == "/.." {
-                input = "/"
-                if let lastSlash = output.lastIndex(of: "/") {
-                    output = String(output[..<lastSlash])
-                } else {
-                    output = ""
-                }
-            } else if input == "." || input == ".." {
-                input = ""
+        let input = Array(path.unicodeScalars)
+        var output: [Unicode.Scalar] = []
+        output.reserveCapacity(input.count)
+        var position = 0
+
+        func rest(is text: String) -> Bool {
+            input[position...].elementsEqual(text.unicodeScalars)
+        }
+        func rest(startsWith text: String) -> Bool {
+            input[position...].starts(with: text.unicodeScalars)
+        }
+        func removeLastSegment() {
+            while let last = output.popLast(), last != "/" {}
+        }
+
+        while position < input.count {
+            if rest(startsWith: "../") {
+                position += 3
+            } else if rest(startsWith: "./") || rest(startsWith: "/./") {
+                position += 2 // "/./" keeps its last "/"
+            } else if rest(is: "/.") {
+                output.append("/")
+                break
+            } else if rest(startsWith: "/../") {
+                position += 3 // keep the last "/"
+                removeLastSegment()
+            } else if rest(is: "/..") {
+                removeLastSegment()
+                output.append("/")
+                break
+            } else if rest(is: ".") || rest(is: "..") {
+                break
             } else {
-                // Move first segment to output.
-                var i = input.startIndex
-                if input.first == "/" { i = input.index(after: i) }
-                while i < input.endIndex && input[i] != "/" {
-                    i = input.index(after: i)
-                }
-                output.append(contentsOf: input[..<i])
-                input = String(input[i...])
+                // Move the first segment to the output.
+                repeat {
+                    output.append(input[position])
+                    position += 1
+                } while position < input.count && input[position] != "/"
             }
         }
-        return output
+        var text = String.UnicodeScalarView()
+        text.append(contentsOf: output)
+        return String(text)
     }
 }

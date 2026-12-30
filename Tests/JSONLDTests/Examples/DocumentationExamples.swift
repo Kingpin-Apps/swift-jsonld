@@ -183,6 +183,22 @@ struct DocumentationExamples {
         #expect(ca == cb)
     }
 
+    // MARK: - Safe mode
+
+    @Test("Safe mode throws on content that the canonical form leaves out")
+    func safeModeExample() async throws {
+        var options = JSONLD.Options()
+        options.safeMode = true
+
+        await #expect(throws: JSONLD.Error.self) {
+            try await JSONLD.canonize([
+                "@context": ["name": "http://xmlns.com/foaf/0.1/name"],
+                "name": "Alice",
+                "note": "not covered by the hash",
+            ], options: options)
+        }
+    }
+
     // MARK: - DocumentLoader wiring (no network)
 
     @Test("URLSessionDocumentLoader can be plugged in via Options")

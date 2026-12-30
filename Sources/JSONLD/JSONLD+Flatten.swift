@@ -19,10 +19,11 @@ extension JSONLD {
         context: JSON? = nil,
         options: Options = Options()
     ) async throws(JSONLD.Error) -> JSON {
+        let options = try options.starting(with: input, context)
         let expanded = try await expand(input, options: options)
 
-        var generator = NodeMapGenerator()
-        try generator.process(expanded)
+        var generator = NodeMapGenerator(options: options)
+        try await generator.process(expanded)
 
         // Emit default graph nodes, with named graphs hoisted as
         // {"@id": <gid>, "@graph": [...]} entries. Free-floating

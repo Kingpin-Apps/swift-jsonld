@@ -24,6 +24,7 @@ extension JSONLD {
         _ input: JSON,
         options: Options = Options()
     ) async throws(JSONLD.Error) -> JSON {
+        let options = try options.starting(with: input)
         var ctx = ActiveContext(
             processingMode: options.processingMode,
             baseIRI: options.base
@@ -52,6 +53,10 @@ extension JSONLD {
         switch expanded {
         case .null: return .array([])
         case .array: return expanded
+        // A document that is only a wrapper around @graph.
+        case .object(let map) where map.count == 1 && map["@graph"] != nil:
+            if case .array = map["@graph"]! { return map["@graph"]! }
+            return .array([map["@graph"]!])
         default: return .array([expanded])
         }
     }

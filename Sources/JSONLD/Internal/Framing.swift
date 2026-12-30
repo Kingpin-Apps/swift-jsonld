@@ -67,7 +67,7 @@ extension JSONLD {
             startingGraph: String,
             frame: JSON,
             options: JSONLD.Options
-        ) throws(JSONLD.Error) -> JSON {
+        ) async throws(JSONLD.Error) -> JSON {
             var state = State(
                 options: options,
                 graph: startingGraph,
@@ -79,7 +79,7 @@ extension JSONLD {
             let subjects = state.graphMap[state.graph] ?? [:]
             let ids = subjects.keys.sorted()
 
-            try Self.frame(
+            try await Self.frame(
                 state: &state,
                 subjects: ids,
                 frame: frame,
@@ -105,14 +105,15 @@ extension JSONLD {
         // MARK: - frame
 
         /// Port of jsonld.js `api.frame` (frame.js:76-323).
-        /// The recursive matching workhorse.
+        /// The recursive matching workhorse. `async` so that its frames live
+        /// on the heap rather than on the small stack of a task.
         static func frame(
             state: inout State,
             subjects: [String],
             frame frameInput: JSON,
             parent: Parent,
             property: String?
-        ) throws(JSONLD.Error) {
+        ) async throws(JSONLD.Error) {
             try validateFrame(frameInput)
             let frame: [String: JSON] = {
                 if case .array(let arr) = frameInput, let first = arr.first, case .object(let m) = first { return m }
@@ -195,6 +196,13 @@ extension JSONLD {
 
                 state.uniqueEmbeds[state.graph]?[id] = UniqueEmbed(parent: parent, property: property)
 
+                // Embedding follows references from node to node, so a flat
+                // document can nest as deeply as it has nodes.
+                if let limit = state.options.maxNestingDepth, state.subjectStack.count >= limit {
+                    throw .other(code: "nesting too deep",
+                                 message: "framing would embed nodes deeper than \(limit) levels")
+                }
+
                 // Push onto stack for circular checks.
                 state.subjectStack.append((subject, state.graph))
 
@@ -218,7 +226,7 @@ extension JSONLD {
                         inner.graph = id
                         inner.embedded = false
                         let innerIDs = (state.graphMap[id] ?? [:]).keys.sorted()
-                        try Self.frame(
+                        try await Self.frame(
                             state: &inner,
                             subjects: innerIDs,
                             frame: .array([subFrame]),
@@ -236,7 +244,7 @@ extension JSONLD {
                 if let included = frame["@included"] {
                     var inner = state
                     inner.embedded = false
-                    try Self.frame(
+                    try await Self.frame(
                         state: &inner,
                         subjects: subjects,
                         frame: included,
@@ -300,7 +308,7 @@ extension JSONLD {
                                     if isSubjectReference(oo), case .object(let refMap) = oo, case .string(let refId) = refMap["@id"] ?? .null {
                                         var inner = state
                                         inner.embedded = true
-                                        try Self.frame(
+                                        try await Self.frame(
                                             state: &inner,
                                             subjects: [refId],
                                             frame: listSubFrame,
@@ -320,7 +328,7 @@ extension JSONLD {
                             // Recurse into subject reference.
                             var inner = state
                             inner.embedded = true
-                            try Self.frame(
+                            try await Self.frame(
                                 state: &inner,
                                 subjects: [refId],
                                 frame: subFrame,
@@ -415,7 +423,7 @@ extension JSONLD {
                                 let revCell = OutputCell(.array([]))
                                 var inner = state
                                 inner.embedded = true
-                                try Self.frame(
+                                try await Self.frame(
                                     state: &inner,
                                     subjects: [otherId],
                                     frame: subFrame,

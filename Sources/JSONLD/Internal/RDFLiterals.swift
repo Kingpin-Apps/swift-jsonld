@@ -34,17 +34,28 @@ enum RDFTerm {
             }
         }
         // Must contain a scheme separator (`:`) before any path char.
-        guard let colon = s.firstIndex(of: ":") else { return false }
-        let scheme = s[..<colon]
-        if scheme.isEmpty { return false }
-        let first = scheme.first!
-        if !first.isLetter { return false }
-        for ch in scheme.dropFirst() {
-            if !(ch.isLetter || ch.isNumber || ch == "+" || ch == "-" || ch == ".") {
-                return false
-            }
+        // RFC 3986 allows only ASCII in a scheme.
+        let scalars = s.unicodeScalars
+        guard let colon = scalars.firstIndex(of: ":"),
+              let first = scalars.first, isASCIILetter(first)
+        else { return false }
+        return scalars[..<colon].allSatisfy {
+            isASCIILetter($0) || isASCIIDigit($0) || $0 == "+" || $0 == "-" || $0 == "."
         }
-        return true
+    }
+
+    /// True for a `@type` value that the context left relative, such as
+    /// `Other`. Keyword-like values are errors rather than relative IRIs.
+    static func isRelativeType(_ s: String) -> Bool {
+        !s.isEmpty && !s.hasPrefix("@") && !s.unicodeScalars.contains(":")
+    }
+
+    private static func isASCIILetter(_ c: Unicode.Scalar) -> Bool {
+        ("a"..."z").contains(c) || ("A"..."Z").contains(c)
+    }
+
+    private static func isASCIIDigit(_ c: Unicode.Scalar) -> Bool {
+        ("0"..."9").contains(c)
     }
 
     /// True when `tag` is a syntactically valid BCP 47 language tag.
@@ -53,23 +64,12 @@ enum RDFTerm {
     /// `primary-subtag` is 1–8 letters and each subsequent subtag is
     /// 1–8 alphanumerics. Doesn't enforce IANA registry.
     static func isWellFormedLanguageTag(_ tag: String) -> Bool {
-        if tag.isEmpty { return false }
-        let parts = tag.split(separator: "-", omittingEmptySubsequences: false)
-        if parts.isEmpty { return false }
-        for (idx, part) in parts.enumerated() {
-            if part.isEmpty { return false }
-            if part.count > 8 { return false }
-            if idx == 0 {
-                for ch in part {
-                    if !ch.isLetter { return false }
-                }
-            } else {
-                for ch in part {
-                    if !ch.isLetter, !ch.isNumber { return false }
-                }
+        let parts = tag.unicodeScalars.split(separator: "-", omittingEmptySubsequences: false)
+        return parts.enumerated().allSatisfy { index, part in
+            (1...8).contains(part.count) && part.allSatisfy {
+                isASCIILetter($0) || (index > 0 && isASCIIDigit($0))
             }
         }
-        return true
     }
 }
 
@@ -93,32 +93,14 @@ enum XSDNumber {
         if d.isNaN { return "NaN" }
         if d.isInfinite { return d > 0 ? "INF" : "-INF" }
 
-        let neg = d < 0
-        let absD = abs(d)
-        // Decompose into mantissa in [1, 10) and integer exponent.
-        let exp = Int(floor(log10(absD)))
-        let mantissa = absD / pow(10.0, Double(exp))
-
-        // Render mantissa with enough precision but trim trailing zeros.
-        var mStr = String(format: "%.15g", mantissa)
-
-        // Ensure a decimal point — XSD requires at least one fractional digit.
-        if !mStr.contains(".") { mStr += ".0" }
-
-        // Trim trailing zeros after the decimal but keep at least one.
-        if let dot = mStr.firstIndex(of: ".") {
-            var end = mStr.endIndex
-            while end > mStr.index(after: dot) {
-                let prev = mStr.index(before: end)
-                if mStr[prev] == "0" { end = prev } else { break }
-            }
-            // Don't strip the digit right after the decimal point.
-            let minEnd = mStr.index(dot, offsetBy: 2)
-            if end < minEnd { end = minEnd }
-            mStr = String(mStr[..<end])
-        }
-
-        return "\(neg ? "-" : "")\(mStr)E\(exp)"
+        // Sixteen significant digits, as jsonld.js prints them. Dividing
+        // by a power of ten instead would add rounding errors.
+        let text = String(format: "%.15e", d)
+        guard let e = text.firstIndex(of: "e"), let exponent = Int(text[text.index(after: e)...]) else { return text }
+        var mantissa = text[..<e]
+        while mantissa.hasSuffix("0") { mantissa.removeLast() }
+        if mantissa.hasSuffix(".") { mantissa += "0" }
+        return "\(mantissa)E\(exponent)"
     }
 }
 
@@ -128,6 +110,17 @@ enum XSDNumber {
 /// form of an `rdf:JSON` literal is the JCS-canonical serialization of
 /// the underlying JSON value.
 enum JCS {
+    /// False when `value` holds a number that ``canonicalize(_:)`` cannot
+    /// write as it is: an infinity, a NaN or a negative zero.
+    static func isExact(_ value: JSONLD.JSON) -> Bool {
+        switch value {
+        case .double(let d): return d.isFinite && !(d == 0 && d.sign == .minus)
+        case .array(let items): return items.allSatisfy(isExact)
+        case .object(let map): return map.values.allSatisfy(isExact)
+        default: return true
+        }
+    }
+
     static func canonicalize(_ value: JSONLD.JSON) -> String {
         switch value {
         case .null: return "null"
@@ -156,9 +149,6 @@ enum JCS {
     }
 
     /// RFC 8785 §3.2.2.3 — ECMA-262 §7.1.12.1 ToString for numbers.
-    /// Swift's default `String(double)` produces the shortest
-    /// round-trippable form and includes the `+` sign on positive
-    /// exponents (`1e+30`), matching the ECMA spec.
     static func canonicalNumber(_ d: Double) -> String {
         if d.isNaN || d.isInfinite { return "null" } // JSON has no NaN/Inf
         // Delegate to the ECMA-262 §7.1.12.1 implementation.

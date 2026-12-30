@@ -23,6 +23,8 @@ extension JSONLD {
         context: JSON,
         options: Options = Options()
     ) async throws(JSONLD.Error) -> JSON {
+        let options = try options.starting(with: input, context)
+
         // First expand the input so we have a normalized starting form.
         let expanded = try await expand(input, options: options)
 
